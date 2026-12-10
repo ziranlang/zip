@@ -12,9 +12,23 @@ export interface Archive {
   error: () => string;
   entries: () => Entry[];
   readText: (entry: string, maxBytes?: number) => string;
+  readBytes: (entry: string, maxBytes?: number) => number[];
   extract: (entry: string, root: string, name: string) => void;
   close: () => void;
 }
 
 /** Opens an archive previously copied into the caller's private directory. */
 export const open: (root: string, name: string) => Archive = native("zip.open");
+
+export interface ByteBuffer {
+  /** Append up to 1 MiB. Invalid bytes or excess input permanently close it. */
+  append: (bytes: number[]) => boolean;
+  /** Consume the complete buffer and validate the ZIP directory. */
+  finish: () => Archive | undefined;
+  close: () => void;
+}
+
+/** Assemble an archive of exactly size bytes (22 bytes to 64 MiB) in C.
+    Entry reads verify the complete extracted content and CRC before returning. */
+export const beginBytes: (size: number) => ByteBuffer | undefined =
+  native("zip.beginBytes");

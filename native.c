@@ -189,6 +189,29 @@ static ZxValue read_text(ZxRuntime *r, ZxValue self, const ZxValue *args,
   return result;
 }
 
+static ZxValue read_bytes(ZxRuntime *r, ZxValue self, const ZxValue *args,
+                          size_t count) {
+  (void)self;
+  Zip *zip = get_zip(r, args, count);
+  size_t index = entry_index(r, zip, count > 1 ? args[1] : zx_void());
+  double limit = zx_optional_number(args, count, 2, 1048576, "zip.readBytes");
+  if (!isfinite(limit) || limit != floor(limit) || limit < 1 ||
+      limit > ZIRAN_ZIP_BYTE_LIMIT || zip->archive.entries[index].size > limit) {
+    fail(r, "entry exceeds its byte limit");
+  }
+  unsigned char *bytes = ziran_zip_read(&zip->archive, index);
+  if (!bytes) {
+    fail(r, zip->archive.error);
+  }
+  size_t length = zip->archive.entries[index].size;
+  ZxValue result = zx_array(r, NULL, 0);
+  for (size_t i = 0; i < length; i++) {
+    zx_set(r, result, zx_number(i), zx_number(bytes[i]));
+  }
+  free(bytes);
+  return result;
+}
+
 static ZxValue extract(ZxRuntime *r, ZxValue self, const ZxValue *args, size_t count) {
   (void)self;
   Zip *zip = get_zip(r, args, count);
@@ -264,6 +287,113 @@ static void bind(ZxRuntime *r, ZxValue methods, const char *name, ZxNative funct
   zx_set(r, methods, zx_utf8(r, name), zx_native_closure(r, function, NULL, 0));
 }
 
+static ZxValue archive_value(ZxRuntime *r, Zip *zip) {
+  ZxValue methods = zx_object(r, NULL, NULL, 0);
+  bind(r, methods, "ready", ready);
+  bind(r, methods, "error", error);
+  bind(r, methods, "entries", entries);
+  bind(r, methods, "readText", read_text);
+  bind(r, methods, "readBytes", read_bytes);
+  bind(r, methods, "extract", extract);
+  bind(r, methods, "close", close_archive);
+  return zx_userdata(r, &zip_class, zip, methods);
+}
+
+typedef struct {
+  Zip *zip;
+  size_t expected;
+  size_t used;
+} ZipBuffer;
+
+static void buffer_close(ZipBuffer *buffer) {
+  if (buffer->zip) {
+    finalize(buffer->zip);
+    buffer->zip = NULL;
+  }
+}
+
+static void buffer_finalize(void *data) {
+  buffer_close(data);
+  free(data);
+}
+
+static const ZxClass buffer_class = {"ZipBuffer", buffer_finalize, NULL};
+
+static ZxValue append_bytes(ZxRuntime *r, ZxValue self, const ZxValue *args,
+                            size_t count) {
+  (void)r;
+  (void)self;
+  ZipBuffer *buffer = zx_check_userdata(args, count, 0, &buffer_class, "zip.append");
+  if (!buffer->zip) {
+    return zx_boolean(0);
+  }
+  if (count < 2 || args[1].type != ZX_ARRAY || args[1].heap->length > 1048576 ||
+      args[1].heap->length > buffer->expected - buffer->used) {
+    buffer_close(buffer);
+    return zx_boolean(0);
+  }
+  for (size_t i = 0; i < args[1].heap->length; i++) {
+    ZxValue byte = args[1].heap->items[i];
+    if (byte.type != ZX_NUMBER || !isfinite(byte.number) || byte.number < 0 ||
+        byte.number > 255 || byte.number != floor(byte.number)) {
+      buffer_close(buffer);
+      return zx_boolean(0);
+    }
+    buffer->zip->bytes[buffer->used++] = (unsigned char)byte.number;
+  }
+  return zx_boolean(1);
+}
+
+static ZxValue finish_bytes(ZxRuntime *r, ZxValue self, const ZxValue *args,
+                            size_t count) {
+  (void)self;
+  ZipBuffer *buffer = zx_check_userdata(args, count, 0, &buffer_class, "zip.finish");
+  if (!buffer->zip || buffer->used != buffer->expected ||
+      !ziran_zip_parse(&buffer->zip->archive, buffer->zip->bytes, buffer->used)) {
+    buffer_close(buffer);
+    return zx_void();
+  }
+  Zip *zip = buffer->zip;
+  buffer->zip = NULL;
+  return archive_value(r, zip);
+}
+
+static ZxValue cancel_bytes(ZxRuntime *r, ZxValue self, const ZxValue *args,
+                            size_t count) {
+  (void)r;
+  (void)self;
+  buffer_close(zx_check_userdata(args, count, 0, &buffer_class, "zip.cancel"));
+  return zx_void();
+}
+
+static ZxValue begin_bytes(ZxRuntime *r, ZxValue self, const ZxValue *args,
+                           size_t count) {
+  (void)self;
+  if (!count || args[0].type != ZX_NUMBER || !isfinite(args[0].number) ||
+      args[0].number != floor(args[0].number) || args[0].number < 22 ||
+      args[0].number > ZIRAN_ZIP_BYTE_LIMIT) {
+    return zx_void();
+  }
+  ZipBuffer *buffer = calloc(1, sizeof *buffer);
+  if (!buffer) {
+    fail(r, "out of memory");
+  }
+  buffer->zip = calloc(1, sizeof *buffer->zip);
+  buffer->expected = (size_t)args[0].number;
+  if (buffer->zip) {
+    buffer->zip->bytes = malloc(buffer->expected);
+  }
+  if (!buffer->zip || !buffer->zip->bytes) {
+    buffer_finalize(buffer);
+    fail(r, "out of memory");
+  }
+  ZxValue methods = zx_object(r, NULL, NULL, 0);
+  bind(r, methods, "append", append_bytes);
+  bind(r, methods, "finish", finish_bytes);
+  bind(r, methods, "close", cancel_bytes);
+  return zx_userdata(r, &buffer_class, buffer, methods);
+}
+
 static ZxValue open_archive(ZxRuntime *r, ZxValue self, const ZxValue *args,
                             size_t count) {
   (void)self;
@@ -282,17 +412,11 @@ static ZxValue open_archive(ZxRuntime *r, ZxValue self, const ZxValue *args,
   load(zip, root, root_length, name, name_length);
   free(root);
   free(name);
-  ZxValue methods = zx_object(r, NULL, NULL, 0);
-  bind(r, methods, "ready", ready);
-  bind(r, methods, "error", error);
-  bind(r, methods, "entries", entries);
-  bind(r, methods, "readText", read_text);
-  bind(r, methods, "extract", extract);
-  bind(r, methods, "close", close_archive);
-  return zx_userdata(r, &zip_class, zip, methods);
+  return archive_value(r, zip);
 }
 
 void zx_zip_register(ZxRuntime *r, void *platform) {
   (void)platform;
   zx_register_native(r, "zip.open", open_archive);
+  zx_register_native(r, "zip.beginBytes", begin_bytes);
 }

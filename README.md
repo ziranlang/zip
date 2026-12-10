@@ -7,6 +7,14 @@ copied into the caller's private directory. Check `ready()` and `error()`,
 then list `entries()`, `readText(entry, maxBytes)` or
 `extract(entry, root, name)`. Close the archive when finished.
 
+`beginBytes(size)` assembles a ZIP from downloaded byte chunks on every target.
+The buffer owns its C storage; append chunks of at most 1 MiB, then call
+`finish()` once to consume the exact completed input and open the archive.
+Invalid bytes, overflow, truncated input or a malformed directory fail closed.
+Call `close()` to cancel; both buffers and archives also release on collection.
+`readBytes(entry, maxBytes)` returns binary content after full CRC validation.
+It defaults to 1 MiB and accepts an explicit limit up to 64 MiB.
+
 Stored and deflate entries are supported. Entry names must be valid UTF-8;
 absolute paths, parent components, symbolic links, special files, duplicate
 names, overlapping ranges, encryption, split archives and ZIP64 are rejected.
