@@ -1,0 +1,99 @@
+{
+  "format": 1,
+  "module": "ziran/zip",
+  "audit_kind": "source-review",
+  "reviewer": "Codex-assisted internal review",
+  "reviewed_at": "2026-12-10",
+  "source_commit": "ac2ea7e17884f58233cf4ea48eefc3e0a8cfd5a1",
+  "source_files": {
+    "archive.c": "b686e957463b79e87122f918a620adb4165419c4046f8abe7ce6f021fa1673e5",
+    "archive.h": "afa8b07a241fe66beff4aa51f62233abd21fb8bd13b623fd65a515767a9713f0",
+    "native.c": "b1994868ae9a5f86e12c1ae0ac631b401adb6e367141ab4e433033057d5bd317",
+    "native.json": "071e6ed6541d589fc845a9e89ffcd567ea54af4ee6ba88ad16c207a69af51d19",
+    "zip.ts": "ca5472fee0b2df1d4297a8f25b493e2560d6b7317b344aff7d0d6a1b584ff6a4",
+    "zx-package.json": "a0c23daeef96d1d6e46aed179ec3b1fa25845844c98d416fe3498cd326015e24"
+  },
+  "status": "reviewed-with-findings",
+  "findings": [
+    {
+      "id": "ZIP-1",
+      "severity": "medium",
+      "status": "open",
+      "title": "Directory authority belongs to the caller",
+      "files": [
+        "native.c"
+      ],
+      "evidence": "O_NOFOLLOW rejects a link as the final directory component or the source file. Ancestor path components, mount changes and hard links are governed by host permissions. The API is not a sandbox and does not replace a directory capability.",
+      "recommendation": "Hosts derive the archive and destination folders from their own private storage, such as a files workspace, and never take them from an untrusted document."
+    },
+    {
+      "id": "ZIP-2",
+      "severity": "low",
+      "status": "open",
+      "title": "Bounded synchronous work still occupies the caller thread",
+      "files": [
+        "archive.c",
+        "native.c"
+      ],
+      "evidence": "Input and total expanded bytes are each limited to 64 MiB, entries to 1,024 and per-entry expansion to 1,024:1. Opening keeps the archive in memory and each read allocates one entry. There is no cancellation or CPU deadline.",
+      "recommendation": "Schedule large imports away from animation-critical work."
+    },
+    {
+      "id": "ZIP-3",
+      "severity": "low",
+      "status": "open",
+      "title": "CRC detects corruption, not forgery",
+      "files": [
+        "archive.c"
+      ],
+      "evidence": "A forged archive may contain correctly recomputed CRC-32 values.",
+      "recommendation": "Applications validate their own format, schema, source account and record limits, and obtain authenticity separately when they need it."
+    }
+  ],
+  "limitations": [
+    "This internal review is not an independent certification. Finite tests and fuzzing do not prove the absence of defects.",
+    "zlib internals, operating-system permissions, system pickers and consumer database schemas are outside this review.",
+    "Android and browser builds were compiled for every supported target; archive behavior was exercised on Linux."
+  ],
+  "quantum": {
+    "classification": "not-cryptographic",
+    "algorithms": [],
+    "notes": "ZIP compression and CRC-32 supply no encryption, authentication or post-quantum protection."
+  },
+  "references": [
+    {
+      "title": "Reviewed parser",
+      "url": "https://git.waozi.xyz/ziran/zip/src/commit/ac2ea7e17884f58233cf4ea48eefc3e0a8cfd5a1/archive.c",
+      "accessed_at": "2026-12-10"
+    },
+    {
+      "title": "Reviewed native file boundary",
+      "url": "https://git.waozi.xyz/ziran/zip/src/commit/ac2ea7e17884f58233cf4ea48eefc3e0a8cfd5a1/native.c",
+      "accessed_at": "2026-12-10"
+    },
+    {
+      "title": "PKWARE ZIP file format specification (APPNOTE.TXT)",
+      "url": "https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT",
+      "accessed_at": "2026-12-10"
+    },
+    {
+      "title": "zlib manual",
+      "url": "https://zlib.net/manual.html",
+      "accessed_at": "2026-12-10"
+    }
+  ],
+  "scope": "Archive bytes, entry names, headers, compressed streams and metadata are untrusted. Checked offset arithmetic bounds the central and local headers, data, extra fields and descriptors before access. Stored and raw deflate streams must match the input length, expanded size and CRC before any output is created. UTF-8 names reject absolute paths, parent, dot and empty components, drive syntax, backslashes, NUL and control characters. ZIP64, multi-disk archives, encryption, unsupported methods and flags, links, special files, duplicate names and overlapping entry ranges fail explicitly. Directory streams must be empty, including deflated ones. Extraction chooses its output basename separately from the entry name and creates a new mode 0600 regular file with O_EXCL, never overwrites, and removes failed partial output.",
+  "verification": "Local AddressSanitizer and UndefinedBehaviorSanitizer checks covered 187 deterministic valid and malformed archives, including truncation at every byte of a fixture, descriptors with and without signatures, directory streams, unsafe names, special files, CRC corruption, limits and conflicting headers. A bounded libFuzzer run processed 25,569,157 inputs in 56 seconds with a 16 KiB input cap and 121 MiB peak RSS, without a detected sanitizer failure. Source, ZX and native API fixtures each passed 20 assertions, and extracted stored and deflated database bytes matched their source. The native module links only libz, libm and libc.",
+  "follow_up_reviews": [
+    {
+      "reviewed_at": "2026-12-10",
+      "reviewer": "Claude-assisted internal review",
+      "source_commit": "ac2ea7e17884f58233cf4ea48eefc3e0a8cfd5a1",
+      "files": [
+        "native.json",
+        "zx-package.json"
+      ],
+      "scope": "Reviewed the build descriptors added for Android and browsers and the package manifest. Each target compiles archive.c and native.c against zlib with the shared text validator. archive.c and native.c compiled warning-free for Android arm64, armv7 and x86_64 and for Emscripten with its zlib port. The reviewed C and TypeScript fingerprints matched the original review, and the 187 sanitizer cases and the 20 source and ZX API assertions passed again."
+    }
+  ]
+}
