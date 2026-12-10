@@ -11,7 +11,7 @@
     "native.c": "b1994868ae9a5f86e12c1ae0ac631b401adb6e367141ab4e433033057d5bd317",
     "native.json": "071e6ed6541d589fc845a9e89ffcd567ea54af4ee6ba88ad16c207a69af51d19",
     "zip.ts": "ca5472fee0b2df1d4297a8f25b493e2560d6b7317b344aff7d0d6a1b584ff6a4",
-    "zx-package.json": "a0c23daeef96d1d6e46aed179ec3b1fa25845844c98d416fe3498cd326015e24"
+    "zx-package.json": "df50250fb74d791e155c0b9132a407c50dc2d88d65493e937535d440d41bb1b4"
   },
   "status": "reviewed-with-findings",
   "findings": [
@@ -94,6 +94,15 @@
         "zx-package.json"
       ],
       "scope": "Reviewed the build descriptors added for Android and browsers and the package manifest. Each target compiles archive.c and native.c against zlib with the shared text validator. archive.c and native.c compiled warning-free for Android arm64, armv7 and x86_64 and for Emscripten with its zlib port. The reviewed C and TypeScript fingerprints matched the original review, and the 187 sanitizer cases and the 20 source and ZX API assertions passed again."
+    },
+    {
+      "reviewed_at": "2026-12-10",
+      "reviewer": "Codex-assisted internal review",
+      "source_commit": "77cac763b472fe78a0ffe3c0d91d7337038e5346",
+      "files": [
+        "zx-package.json"
+      ],
+      "scope": "Compared the exact dependency pins with their reviewed manifest and verified each new pin descends from the old pin in its canonical repository. The changed declarations are ziran/text. Other manifest fields and reviewed file fingerprints matched. This follow-up reviewed the manifest changes."
     }
   ]
 }
