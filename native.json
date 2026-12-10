@@ -1,0 +1,8 @@
+{
+  "register": "zx_zip_register",
+  "dependencies": ["text"],
+  "sources": ["archive.c"],
+  "native": { "sources": ["native.c"], "packages": ["zlib"] },
+  "android": { "sources": ["native.c"], "libraries": ["z"] },
+  "web": { "sources": ["native.c"], "packages": ["zlib"] }
+}

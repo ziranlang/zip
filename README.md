@@ -1,0 +1,25 @@
+# ZIP
+
+Read ZIP archives and extract their files.
+
+`open(root, name)` from `ziran/zip/zip` reads a regular archive previously
+copied into the caller's private directory. Check `ready()` and `error()`,
+then list `entries()`, `readText(entry, maxBytes)` or
+`extract(entry, root, name)`. Close the archive when finished.
+
+Stored and deflate entries are supported. Entry names must be valid UTF-8;
+absolute paths, parent components, symbolic links, special files, duplicate
+names, overlapping ranges, encryption, split archives and ZIP64 are rejected.
+An archive contains at most 1,024 entries and 64 MiB of compressed input and
+total expanded output. An entry's expansion ratio cannot exceed 1,024:1.
+Extraction verifies the complete stream, declared sizes and CRC-32 before
+writing. Text reads also validate UTF-8 and are limited to 1 MiB.
+
+The destination is one basename in an existing private directory. Extraction
+creates a new regular file with private permissions; it never replaces an
+existing destination. No archive entry controls an output path. Failed writes
+remove their partial output. `root` must be an absolute directory, and source
+and destination files cannot be symbolic links.
+
+The implementation is C99 with zlib for deflate and CRC-32. It has no graphical
+dependencies and starts no services.
