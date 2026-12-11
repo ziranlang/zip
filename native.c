@@ -1,6 +1,8 @@
 #include "archive.h"
+#include "writer.h"
 #include "ziran_text.h"
 #include "zx/runtime.h"
+#include "zx/sha256.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -283,6 +285,74 @@ static ZxValue close_archive(ZxRuntime *r, ZxValue self, const ZxValue *args,
   return zx_void();
 }
 
+typedef struct {
+  ZxSha256 hash;
+  FilesWriter *writer;
+} CheckedEntry;
+
+static int check_chunk(void *state, const unsigned char *bytes, size_t length) {
+  CheckedEntry *entry = state;
+  zx_sha256_update(&entry->hash, bytes, length);
+  return !entry->writer || files_writer_write(entry->writer, bytes, length, NULL, 0);
+}
+
+/* checkEntry(entry, size, digest) or extractChecked(entry, size, digest, root, name).
+ */
+static ZxValue check_entry(ZxRuntime *r, ZxValue self, const ZxValue *args,
+                           size_t count) {
+  (void)self;
+  Zip *zip = get_zip(r, args, count);
+  if ((count != 4 && count != 6) || args[2].type != ZX_NUMBER ||
+      args[3].type != ZX_STRING || args[3].heap->length != 64) {
+    return zx_boolean(0);
+  }
+  size_t index = entry_index(r, zip, args[1]);
+  size_t size = zip->archive.entries[index].size;
+  if (args[2].number != (double)size || zip->archive.entries[index].directory) {
+    return zx_boolean(0);
+  }
+  char expected[65];
+  for (size_t i = 0; i < 64; i++) {
+    uint16_t byte = args[3].heap->text[i];
+    if (!((byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f'))) {
+      return zx_boolean(0);
+    }
+    expected[i] = (char)byte;
+  }
+  expected[64] = 0;
+  CheckedEntry checked = {.hash = zx_sha256_begin()};
+  if (count == 6) {
+    if (args[4].type != ZX_STRING || args[5].type != ZX_STRING) {
+      return zx_boolean(0);
+    }
+    size_t root_length, name_length;
+    char *root = zx_to_utf8_bytes(r, args[4], &root_length);
+    char *name = zx_to_utf8_bytes(r, args[5], &name_length);
+    int directory =
+        basename_valid(name, name_length) ? directory_open(root, root_length) : -1;
+    free(root);
+    if (directory >= 0) {
+      checked.writer = files_writer_open_at(directory, name, size ? size : 1, NULL, 0);
+      close(directory);
+    }
+    free(name);
+    if (!checked.writer) {
+      return zx_boolean(0);
+    }
+  }
+  int valid = ziran_zip_stream(&zip->archive, index, check_chunk, &checked);
+  if (valid) {
+    char actual[65];
+    zx_sha256_finish(checked.hash, actual);
+    valid = strcmp(actual, expected) == 0;
+  }
+  if (valid && checked.writer) {
+    valid = files_writer_finish(checked.writer, NULL, 0);
+  }
+  files_writer_dispose(checked.writer);
+  return zx_boolean(valid);
+}
+
 static void bind(ZxRuntime *r, ZxValue methods, const char *name, ZxNative function) {
   zx_set(r, methods, zx_utf8(r, name), zx_native_closure(r, function, NULL, 0));
 }
@@ -295,6 +365,8 @@ static ZxValue archive_value(ZxRuntime *r, Zip *zip) {
   bind(r, methods, "readText", read_text);
   bind(r, methods, "readBytes", read_bytes);
   bind(r, methods, "extract", extract);
+  bind(r, methods, "checkEntry", check_entry);
+  bind(r, methods, "extractChecked", check_entry);
   bind(r, methods, "close", close_archive);
   return zx_userdata(r, &zip_class, zip, methods);
 }

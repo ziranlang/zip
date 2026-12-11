@@ -46,4 +46,15 @@ The Android and browser build descriptors were reviewed at `ac2ea7e17884`.
 x86_64 and for Emscripten with its zlib port; archive behavior was exercised on
 Linux. The review excludes zlib internals, system picker implementations,
 operating-system permissions and consumer database schemas. Finite checks do not prove the absence of defects.
-The module performs no cryptography and makes no post-quantum claim.
+The original review covered compression and CRC-32.
+
+The checked-extraction follow-up reviewed the new stream callback and file
+publication path. The callback receives provisional chunks of at most 16 KiB.
+The parser checks the complete expanded size and CRC, and the writer publishes
+only when the entry also matches the caller's expected SHA-256. A failed check
+disposes the temporary file. Local checks covered stored and deflated content,
+empty entries, CRC failure, incorrect expected sizes and hashes, and preserving
+the existing destination on failure. All three entries from the original
+Practice music pack matched their recorded sizes and digests. Callers supply
+the expected digest from a trusted source. Archive input still occupies memory,
+even when output is streamed, and the earlier directory boundary still applies.

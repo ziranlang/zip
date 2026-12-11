@@ -14,6 +14,16 @@ export interface Archive {
   readText: (entry: string, maxBytes?: number) => string;
   readBytes: (entry: string, maxBytes?: number) => number[];
   extract: (entry: string, root: string, name: string) => void;
+  /** Verify the declared size, CRC-32 and expected SHA-256 in bounded chunks. */
+  checkEntry: (entry: string, size: number, sha256: string) => boolean;
+  /** Atomically replace a private file after the same verification. */
+  extractChecked: (
+    entry: string,
+    size: number,
+    sha256: string,
+    root: string,
+    name: string
+  ) => boolean;
   close: () => void;
 }
 

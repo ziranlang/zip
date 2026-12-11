@@ -40,4 +40,10 @@ void ziran_zip_clear(ZiranZipArchive *archive);
    Even an empty file returns an allocation. The caller frees the result. */
 unsigned char *ziran_zip_read(ZiranZipArchive *archive, size_t index);
 
+/* Chunks are provisional until the complete stream and CRC have passed.
+   A sink must discard its output if this returns false. */
+typedef int (*ZiranZipChunk)(void *, const unsigned char *, size_t);
+int ziran_zip_stream(ZiranZipArchive *archive, size_t index, ZiranZipChunk chunk,
+                     void *state);
+
 #endif
