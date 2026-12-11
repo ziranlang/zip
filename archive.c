@@ -1,10 +1,9 @@
 #include "archive.h"
+#include "deflate.h"
 #include "../text/ziran_text.h"
 
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <zlib.h>
 
 static uint16_t little16(const unsigned char *bytes) {
   return (uint16_t)((uint16_t)bytes[0] | ((uint16_t)bytes[1] << 8));
@@ -16,7 +15,12 @@ static uint32_t little32(const unsigned char *bytes) {
 }
 
 static int failure(ZiranZipArchive *archive, const char *message) {
-  snprintf(archive->error, sizeof archive->error, "%s", message);
+  size_t length = strlen(message);
+  if (length >= sizeof archive->error) {
+    length = sizeof archive->error - 1;
+  }
+  memcpy(archive->error, message, length);
+  archive->error[length] = 0;
   return 0;
 }
 
@@ -271,59 +275,46 @@ static const ZiranZipEntry *file_entry(ZiranZipArchive *archive, size_t index) {
   return entry;
 }
 
+typedef struct {
+  uint32_t crc;
+  ZiranZipChunk chunk;
+  void *state;
+} Stream;
+
+static int stream_chunk(void *state, const unsigned char *bytes, size_t length) {
+  Stream *stream = state;
+  stream->crc = ziran_zip_crc32(stream->crc, bytes, length);
+  return !stream->chunk || stream->chunk(stream->state, bytes, length);
+}
+
 static int stream_entry(ZiranZipArchive *archive, const ZiranZipEntry *entry,
                         ZiranZipChunk chunk, void *state) {
   enum { CHUNK = 16384 };
 
   const unsigned char *input = archive->bytes + entry->data_offset;
-  uLong crc = crc32(0, Z_NULL, 0);
+  Stream stream = {.chunk = chunk, .state = state};
   if (entry->method == 0) {
     for (size_t offset = 0; offset < entry->size;) {
       size_t length = entry->size - offset;
       if (length > CHUNK) {
         length = CHUNK;
       }
-      crc = crc32(crc, input + offset, (uInt)length);
-      if (chunk && !chunk(state, input + offset, length)) {
+      if (!stream_chunk(&stream, input + offset, length)) {
         return 0;
       }
       offset += length;
     }
   } else {
-    z_stream stream = {.next_in = (Bytef *)input, .avail_in = entry->compressed_size};
-    if (inflateInit2(&stream, -MAX_WBITS) != Z_OK) {
-      return failure(archive, "cannot start entry decompression");
-    }
-    unsigned char bytes[CHUNK];
-    int complete = 0, accepted = 1;
-    while (accepted) {
-      stream.next_out = bytes;
-      stream.avail_out = sizeof bytes;
-      int result = inflate(&stream, Z_NO_FLUSH);
-      size_t length = sizeof bytes - stream.avail_out;
-      if (stream.total_out > entry->size ||
-          (result != Z_OK && result != Z_STREAM_END)) {
-        break;
-      }
-      if (length) {
-        crc = crc32(crc, bytes, (uInt)length);
-        accepted = !chunk || chunk(state, bytes, length);
-      }
-      if (result == Z_STREAM_END) {
-        complete = stream.total_out == entry->size && stream.avail_in == 0;
-        break;
-      }
-    }
-    inflateEnd(&stream);
-    if (!accepted) {
+    int result = ziran_zip_inflate(input, entry->compressed_size, entry->size,
+                                   stream_chunk, &stream);
+    if (result < 0) {
       return 0;
     }
-    if (!complete) {
+    if (!result) {
       return failure(archive, "entry stream or CRC is corrupt");
     }
   }
-  return (uint32_t)crc == entry->crc ||
-         failure(archive, "entry stream or CRC is corrupt");
+  return stream.crc == entry->crc || failure(archive, "entry stream or CRC is corrupt");
 }
 
 int ziran_zip_stream(ZiranZipArchive *archive, size_t index, ZiranZipChunk chunk,

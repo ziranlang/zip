@@ -3,12 +3,19 @@
   "name": "ziran/zip",
   "description": "Read ZIP archives and extract their files.",
   "dependencies": {
-    "ziran/files": "672210a315d1000b70b46ed736a19799ce9cd396",
+    "ziran/files": "0b185dda8e5c576b25339da20785d26c521d868b",
     "ziran/text": "726cfd92f015fd47efad7687785cb2ea6ff74f71"
   },
-  "entries": { "zip": { "source": "zip.ts", "kind": "library" } },
+  "entries": {
+    "zip": {
+      "source": "zip.ts",
+      "kind": "library"
+    }
+  },
   "hosts": {
     "native": "native.json",
-    "include": ["archive.c", "archive.h", "native.c"]
+    "include": [
+      "files.c"
+    ]
   }
 }

@@ -1,0 +1,280 @@
+#include "deflate.h"
+
+#include <string.h>
+
+typedef struct {
+  const unsigned char *input;
+  size_t length, offset;
+  unsigned bits, count;
+  unsigned char window[32768], output[16384];
+  size_t produced, expected, used;
+  ZiranZipChunk chunk;
+  void *state;
+} Inflate;
+
+typedef struct {
+  unsigned short count[16], symbols[288];
+} Huffman;
+
+static int bits(Inflate *stream, unsigned count) {
+  while (stream->count < count) {
+    if (stream->offset == stream->length) {
+      return -1;
+    }
+    stream->bits |= (unsigned)stream->input[stream->offset++] << stream->count;
+    stream->count += 8;
+  }
+  unsigned result = stream->bits & ((1u << count) - 1);
+  stream->bits >>= count;
+  stream->count -= count;
+  return (int)result;
+}
+
+static int tree(Huffman *table, const unsigned char *lengths, unsigned count,
+                int complete) {
+  memset(table, 0, sizeof *table);
+  unsigned maximum = 0;
+  for (unsigned at = 0; at < count; at++) {
+    unsigned length = lengths[at];
+    if (length > 15) {
+      return 0;
+    }
+    table->count[length]++;
+    if (length > maximum) {
+      maximum = length;
+    }
+  }
+  int left = 1;
+  for (unsigned length = 1; length <= 15; length++) {
+    left = left * 2 - table->count[length];
+    if (left < 0) {
+      return 0;
+    }
+  }
+  if (left && (complete || maximum > 1)) {
+    return 0;
+  }
+  unsigned offsets[16] = {0};
+  for (unsigned length = 1; length < 15; length++) {
+    offsets[length + 1] = offsets[length] + table->count[length];
+  }
+  for (unsigned at = 0; at < count; at++) {
+    unsigned length = lengths[at];
+    if (length) {
+      table->symbols[offsets[length]++] = (unsigned short)at;
+    }
+  }
+  return 1;
+}
+
+static int symbol(Inflate *stream, const Huffman *table) {
+  unsigned code = 0, first = 0, index = 0;
+  for (unsigned length = 1; length <= 15; length++) {
+    int bit = bits(stream, 1);
+    if (bit < 0) {
+      return -1;
+    }
+    code |= (unsigned)bit;
+    unsigned count = table->count[length];
+    if (code >= first && code - first < count) {
+      return table->symbols[index + code - first];
+    }
+    index += count;
+    first = (first + count) << 1;
+    code <<= 1;
+  }
+  return -1;
+}
+
+static int output(Inflate *stream, unsigned char byte) {
+  if (stream->produced == stream->expected) {
+    return 0;
+  }
+  stream->window[stream->produced++ & 32767] = byte;
+  stream->output[stream->used++] = byte;
+  if (stream->used == sizeof stream->output) {
+    if (stream->chunk && !stream->chunk(stream->state, stream->output, stream->used)) {
+      return -1;
+    }
+    stream->used = 0;
+  }
+  return 1;
+}
+
+static int codes(Inflate *stream, const Huffman *literal, const Huffman *distance) {
+  static const unsigned short lengths[] = {3,  4,  5,  6,   7,   8,   9,   10,  11, 13,
+                                           15, 17, 19, 23,  27,  31,  35,  43,  51, 59,
+                                           67, 83, 99, 115, 131, 163, 195, 227, 258};
+  static const unsigned char length_bits[] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1,
+                                              1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
+                                              4, 4, 4, 4, 5, 5, 5, 5, 0};
+  static const unsigned short distances[] = {
+      1,    2,    3,    4,    5,    7,    9,    13,    17,    25,
+      33,   49,   65,   97,   129,  193,  257,  385,   513,   769,
+      1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+  static const unsigned char distance_bits[] = {0, 0, 0,  0,  1,  1,  2,  2,  3,  3,
+                                                4, 4, 5,  5,  6,  6,  7,  7,  8,  8,
+                                                9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+  for (;;) {
+    int value = symbol(stream, literal);
+    if (value < 0 || value > 285) {
+      return 0;
+    }
+    if (value == 256) {
+      return 1;
+    }
+    if (value < 256) {
+      int accepted = output(stream, (unsigned char)value);
+      if (accepted != 1) {
+        return accepted;
+      }
+      continue;
+    }
+    unsigned slot = (unsigned)value - 257;
+    int extra = bits(stream, length_bits[slot]);
+    if (extra < 0) {
+      return 0;
+    }
+    unsigned length = lengths[slot] + (unsigned)extra;
+    value = symbol(stream, distance);
+    if (value < 0 || value >= 30) {
+      return 0;
+    }
+    extra = bits(stream, distance_bits[value]);
+    if (extra < 0) {
+      return 0;
+    }
+    unsigned back = distances[value] + (unsigned)extra;
+    if (back > stream->produced || length > stream->expected - stream->produced) {
+      return 0;
+    }
+    while (length--) {
+      unsigned char byte = stream->window[(stream->produced - back) & 32767];
+      int accepted = output(stream, byte);
+      if (accepted != 1) {
+        return accepted;
+      }
+    }
+  }
+}
+
+static int dynamic(Inflate *stream, Huffman *literal, Huffman *distance) {
+  static const unsigned char order[] = {16, 17, 18, 0, 8,  7, 9,  6, 10, 5,
+                                        11, 4,  12, 3, 13, 2, 14, 1, 15};
+  int a = bits(stream, 5), b = bits(stream, 5), c = bits(stream, 4);
+  if (a < 0 || b < 0 || c < 0 || a > 29 || b > 29) {
+    return 0;
+  }
+  unsigned literals = (unsigned)a + 257, distances = (unsigned)b + 1;
+  unsigned char lengths[320] = {0};
+  for (unsigned at = 0; at < (unsigned)c + 4; at++) {
+    int value = bits(stream, 3);
+    if (value < 0) {
+      return 0;
+    }
+    lengths[order[at]] = (unsigned char)value;
+  }
+  if (!tree(literal, lengths, 19, 1)) {
+    return 0;
+  }
+  unsigned used = 0;
+  while (used < literals + distances) {
+    int value = symbol(stream, literal);
+    if (value < 0) {
+      return 0;
+    }
+    if (value < 16) {
+      lengths[used++] = (unsigned char)value;
+      continue;
+    }
+    if (value == 16 && !used) {
+      return 0;
+    }
+    int extra = bits(stream, value == 16 ? 2 : value == 17 ? 3 : 7);
+    if (extra < 0) {
+      return 0;
+    }
+    unsigned repeat = (unsigned)extra + (value == 18 ? 11 : 3);
+    unsigned char previous = value == 16 ? lengths[used - 1] : 0;
+    if (repeat > literals + distances - used) {
+      return 0;
+    }
+    while (repeat--) {
+      lengths[used++] = previous;
+    }
+  }
+  return lengths[256] && tree(literal, lengths, literals, 0) &&
+         tree(distance, lengths + literals, distances, 0);
+}
+
+int ziran_zip_inflate(const unsigned char *input, size_t length, size_t expected,
+                      ZiranZipChunk chunk, void *state) {
+  Inflate stream = {.input = input,
+                    .length = length,
+                    .expected = expected,
+                    .chunk = chunk,
+                    .state = state};
+  Huffman literal, distance;
+  int last;
+  do {
+    last = bits(&stream, 1);
+    int kind = bits(&stream, 2);
+    if (last < 0 || kind < 0 || kind == 3) {
+      return 0;
+    }
+    if (kind == 0) {
+      stream.bits = stream.count = 0;
+      int size = bits(&stream, 16), inverse = bits(&stream, 16);
+      if (size < 0 || inverse < 0 || ((unsigned)size ^ (unsigned)inverse) != 65535 ||
+          (size_t)size > stream.length - stream.offset ||
+          (size_t)size > stream.expected - stream.produced) {
+        return 0;
+      }
+      while (size--) {
+        int accepted = output(&stream, stream.input[stream.offset++]);
+        if (accepted != 1) {
+          return accepted;
+        }
+      }
+    } else {
+      if (kind == 1) {
+        unsigned char lengths[320];
+        for (unsigned at = 0; at < 320; at++) {
+          lengths[at] = at < 144 ? 8 : at < 256 ? 9 : at < 280 ? 7 : at < 288 ? 8 : 5;
+        }
+        tree(&literal, lengths, 288, 1);
+        tree(&distance, lengths + 288, 32, 1);
+      } else if (!dynamic(&stream, &literal, &distance)) {
+        return 0;
+      }
+      int accepted = codes(&stream, &literal, &distance);
+      if (accepted != 1) {
+        return accepted;
+      }
+    }
+  } while (!last);
+  if (stream.offset != length || stream.produced != expected) {
+    return 0;
+  }
+  return !stream.used || !chunk || chunk(state, stream.output, stream.used) ? 1 : -1;
+}
+
+uint32_t ziran_zip_crc32(uint32_t crc, const unsigned char *bytes, size_t length) {
+  static uint32_t table[256];
+  static int initialized;
+  if (!initialized) {
+    for (unsigned at = 0; at < 256; at++) {
+      uint32_t value = at;
+      for (unsigned bit = 0; bit < 8; bit++) {
+        value = (value >> 1) ^ ((value & 1) ? 0xedb88320u : 0);
+      }
+      table[at] = value;
+    }
+    initialized = 1;
+  }
+  crc = ~crc;
+  for (size_t at = 0; at < length; at++) {
+    crc = table[(crc ^ bytes[at]) & 255] ^ (crc >> 8);
+  }
+  return ~crc;
+}

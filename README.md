@@ -8,7 +8,7 @@ then list `entries()`, `readText(entry, maxBytes)` or
 `extract(entry, root, name)`. Close the archive when finished.
 
 `beginBytes(size)` assembles a ZIP from downloaded byte chunks on every target.
-The buffer owns its C storage; append chunks of at most 1 MiB, then call
+The buffer owns its portable ZX storage; append chunks of at most 1 MiB, then call
 `finish()` once to consume the exact completed input and open the archive.
 Invalid bytes, overflow, truncated input or a malformed directory fail closed.
 Call `close()` to cancel; both buffers and archives also release on collection.
@@ -35,5 +35,15 @@ output path for both operations. Failed writes remove their partial output.
 `root` must be an absolute directory with an ordinary directory as its final
 component. Source archives must be regular files.
 
-The implementation is C99 with zlib for deflate and CRC-32. It has no graphical
-dependencies and starts no services.
+Archive parsing, raw DEFLATE, CRC-32, SHA-256 verification, byte buffering and
+the public archive methods compile from C99 into the package's `.zx` image.
+They run directly in native and browser ZX runners without a native ZIP
+module, zlib or WebAssembly. The TypeScript entry supplies types and forwards
+calls to those C functions.
+
+`open`, `extract` and `extractChecked` use the explicit `zip.files` host service
+for filesystem access. Its native, Android, Windows and browser implementations
+handle regular files and durable writers; they contain no archive algorithms.
+`beginBytes`, entry reads and `checkEntry` need no filesystem provider. Published
+packages contain ZX and declarations plus the filesystem host source, without
+the algorithm implementation sources. The module starts no services.

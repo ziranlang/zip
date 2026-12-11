@@ -1,4 +1,10 @@
 import { native } from "ziran";
+import { zx_zip_begin, zx_zip_open } from "./client.c";
+
+function files(request: unknown): unknown {
+  const call = native("zip.files") as (request: unknown) => unknown;
+  return call(request);
+}
 
 export interface Entry {
   name: string;
@@ -28,7 +34,10 @@ export interface Archive {
 }
 
 /** Opens an archive previously copied into the caller's private directory. */
-export const open: (root: string, name: string) => Archive = native("zip.open");
+export const open: (root: string, name: string) => Archive = (
+  root: unknown,
+  name: unknown
+) => zx_zip_open(files, root, name) as Archive;
 
 export interface ByteBuffer {
   /** Append up to 1 MiB. Invalid bytes or excess input permanently close it. */
@@ -40,5 +49,5 @@ export interface ByteBuffer {
 
 /** Assemble an archive of exactly size bytes (22 bytes to 64 MiB) in C.
     Entry reads verify the complete extracted content and CRC before returning. */
-export const beginBytes: (size: number) => ByteBuffer | undefined =
-  native("zip.beginBytes");
+export const beginBytes: (size: number) => ByteBuffer | undefined = (size: unknown) =>
+  zx_zip_begin(files, size) as ByteBuffer | undefined;
