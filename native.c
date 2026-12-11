@@ -1,6 +1,6 @@
 #include "archive.h"
 #include "writer.h"
-#include "ziran_text.h"
+#include "../text/ziran_text.h"
 #include "zx/runtime.h"
 #include "zx/sha256.h"
 

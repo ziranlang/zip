@@ -1,5 +1,5 @@
 #include "archive.h"
-#include "ziran_text.h"
+#include "../text/ziran_text.h"
 
 #include <stdio.h>
 #include <stdlib.h>

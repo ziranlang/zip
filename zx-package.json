@@ -4,7 +4,7 @@
   "description": "Read ZIP archives and extract their files.",
   "dependencies": {
     "ziran/files": "672210a315d1000b70b46ed736a19799ce9cd396",
-    "ziran/text": "5f8889f5c890c00466f8cbfe956e102eaa78a84e"
+    "ziran/text": "726cfd92f015fd47efad7687785cb2ea6ff74f71"
   },
   "entries": { "zip": { "source": "zip.ts", "kind": "library" } },
   "hosts": {
