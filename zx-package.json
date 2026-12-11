@@ -3,7 +3,7 @@
   "name": "ziran/zip",
   "description": "Read ZIP archives and extract their files.",
   "dependencies": {
-    "ziran/files": "0b185dda8e5c576b25339da20785d26c521d868b",
+    "ziran/files": "c1b9bb0ec0fb0f08df5f8a24d1d707edaed485f0",
     "ziran/text": "726cfd92f015fd47efad7687785cb2ea6ff74f71"
   },
   "entries": {
