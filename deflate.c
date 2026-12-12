@@ -148,6 +148,16 @@ static int codes(Inflate *stream, const Huffman *literal, const Huffman *distanc
     if (back > stream->produced || length > stream->expected - stream->produced) {
       return 0;
     }
+    size_t cursor = stream->produced & 32767;
+    if (back <= cursor && length <= sizeof stream->window - cursor &&
+        length < sizeof stream->output - stream->used) {
+      unsigned char *dest = stream->window + cursor;
+      ziran_zip_match(dest, back, length);
+      memcpy(stream->output + stream->used, dest, length);
+      stream->produced += length;
+      stream->used += length;
+      continue;
+    }
     while (length--) {
       unsigned char byte = stream->window[(stream->produced - back) & 32767];
       int accepted = output(stream, byte);

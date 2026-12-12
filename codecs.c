@@ -18,6 +18,18 @@ static unsigned adler(const uint8_t *p, size_t size) {
   while (size) {
     size_t n = size < 5552 ? size : 5552;
     size -= n;
+    /* A group contributes its sum to a and its weighted sum to b. */
+    while (n >= 16) {
+      unsigned sum = 0, weighted = 0;
+      for (unsigned i = 0; i < 16; i++) {
+        sum += p[i];
+        weighted += (16 - i) * p[i];
+      }
+      b += 16 * a + weighted;
+      a += sum;
+      p += 16;
+      n -= 16;
+    }
     while (n--) {
       a += *p++;
       b += a;
@@ -83,11 +95,9 @@ static void extension(Writer *w, size_t len) {
     return;
   }
   len -= 15;
-  while (len >= 255) {
-    *w->p++ = 255;
-    len -= 255;
-  }
-  *w->p++ = len;
+  memset(w->p, 255, len / 255);
+  w->p += len / 255;
+  *w->p++ = len % 255;
 }
 
 static void sequence(Writer *w, const uint8_t *p, size_t literals, unsigned distance,
@@ -143,6 +153,9 @@ uint8_t *zc_compress(ZcFormat format, const uint8_t *p, size_t size, int level,
       size_t count = 4, max = lz4 ? size - i - 5 : size - i;
       if (!lz4 && max > 258) {
         max = 258;
+      }
+      while (max - count >= 256 && !memcmp(p + prev + count, p + i + count, 256)) {
+        count += 256;
       }
       while (count + 8 <= max && !memcmp(p + prev + count, p + i + count, 8)) {
         count += 8;
@@ -230,15 +243,8 @@ static int un_lz4(uint8_t *out, size_t cap, const uint8_t *p, const uint8_t *end
       return 0;
     }
     match += 4;
-    if (d >= match) {
-      memcpy(out + pos, out + pos - d, match);
-      pos += match;
-    } else {
-      while (match--) {
-        out[pos] = out[pos - d];
-        pos++;
-      }
-    }
+    ziran_zip_match(out + pos, d, match);
+    pos += match;
   }
   return 0;
 }
