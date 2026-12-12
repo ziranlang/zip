@@ -120,16 +120,24 @@ uint8_t *zc_compress(ZcFormat format, const uint8_t *p, size_t size, int level,
     return NULL;
   }
   unsigned shift = level > 5 ? 16 : level > 0 && level < 4 ? 20 : 18;
-  uint32_t *table = calloc(1u << (32 - shift), sizeof *table);
-  uint8_t *out = malloc(size * 2 + 64);
+  int lz4 = format == ZC_LZ4;
+  size_t slots = 1u << (32 - shift);
+  /* LZ4 can consume a long run after very few probes. Initialize one bit
+     per slot and never read an unoccupied position in the match table. */
+  uint32_t *table =
+      lz4 ? malloc(slots * sizeof *table + slots / 8) : calloc(slots, sizeof *table);
+  /* A match saves at least one byte, covering the extra literal length
+     terminator. Long lengths consume one extension byte per 255 bytes. */
+  uint8_t *out = malloc(lz4 ? size + size / 255 + 20 : size * 2 + 64);
   if (!out || !table) {
     free(out);
     free(table);
     return NULL;
   }
   Writer w = {.p = out};
-  int lz4 = format == ZC_LZ4;
+  uint8_t *used = (uint8_t *)(table + slots);
   if (lz4) {
+    memset(used, 0, slots / 8);
     write32(out, size);
     w.p += 4;
   } else {
@@ -147,12 +155,24 @@ uint8_t *zc_compress(ZcFormat format, const uint8_t *p, size_t size, int level,
   while (size - i >= (lz4 ? 12u : 4u) && level != 0) {
     uint32_t word = read32(p + i);
     unsigned slot = (word * 2654435761u) >> shift;
-    size_t prev = table[slot] - 1u;
+    size_t prev = i;
+    if (lz4) {
+      unsigned mask = 1u << (slot & 7);
+      if (used[slot >> 3] & mask) {
+        prev = table[slot] - 1u;
+      }
+      used[slot >> 3] |= mask;
+    } else {
+      prev = table[slot] - 1u;
+    }
     table[slot] = i + 1;
     if (prev < i && i - prev <= (lz4 ? 65535u : 32768u) && read32(p + prev) == word) {
       size_t count = 4, max = lz4 ? size - i - 5 : size - i;
       if (!lz4 && max > 258) {
         max = 258;
+      }
+      while (max - count >= 4096 && !memcmp(p + prev + count, p + i + count, 4096)) {
+        count += 4096;
       }
       while (max - count >= 256 && !memcmp(p + prev + count, p + i + count, 256)) {
         count += 256;
