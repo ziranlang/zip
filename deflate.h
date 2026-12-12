@@ -3,7 +3,8 @@
 
 #include "archive.h"
 
-/* Raw RFC 1951 stream. Returns 1 after exact input/output consumption, 0 for
+/* Pass SIZE_MAX for streams without a declared output size and bound the sink.
+ * Raw RFC 1951 stream. Returns 1 after exact input/output consumption, 0 for
  * malformed input, and -1 when the caller rejects a provisional chunk. */
 int ziran_zip_inflate(const unsigned char *input, size_t length, size_t expected,
                       ZiranZipChunk chunk, void *state);

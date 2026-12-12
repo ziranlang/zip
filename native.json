@@ -1,5 +1,5 @@
 {
   "register": "zx_zip_files_register",
   "dependencies": ["files"],
-  "sources": ["files.c"]
+  "sources": ["files.c", "codecs.c", "deflate.c", "archive.c"]
 }

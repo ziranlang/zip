@@ -15,7 +15,7 @@
   "hosts": {
     "native": "native.json",
     "include": [
-      "files.c"
+      "files.c", "codecs.h", "deflate.h", "archive.h"
     ]
   }
 }

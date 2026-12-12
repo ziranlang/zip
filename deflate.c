@@ -253,7 +253,8 @@ int ziran_zip_inflate(const unsigned char *input, size_t length, size_t expected
       }
     }
   } while (!last);
-  if (stream.offset != length || stream.produced != expected) {
+  if (stream.offset != length ||
+      (expected != SIZE_MAX && stream.produced != expected)) {
     return 0;
   }
   return !stream.used || !chunk || chunk(state, stream.output, stream.used) ? 1 : -1;

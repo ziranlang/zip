@@ -1,0 +1,351 @@
+#include "codecs.h"
+#include "deflate.h"
+#include <stdlib.h>
+#include <string.h>
+
+static unsigned read32(const uint8_t *p) {
+  return p[0] | p[1] << 8 | p[2] << 16 | (unsigned)p[3] << 24;
+}
+
+static void write32(uint8_t *p, unsigned a) {
+  for (unsigned i = 0; i < 4; i++) {
+    p[i] = a >> (8 * i);
+  }
+}
+
+static unsigned adler(const uint8_t *p, size_t size) {
+  unsigned a = 1, b = 0;
+  while (size) {
+    size_t n = size < 5552 ? size : 5552;
+    size -= n;
+    while (n--) {
+      a += *p++;
+      b += a;
+    }
+    a %= 65521;
+    b %= 65521;
+  }
+  return a | (b << 16);
+}
+
+typedef struct {
+  uint8_t *p;
+  unsigned pending, count;
+} Writer;
+
+static void send_bits(Writer *w, unsigned x, unsigned n) {
+  w->pending |= x << w->count;
+  w->count += n;
+  while (w->count >= 8) {
+    *w->p++ = w->pending;
+    w->pending >>= 8;
+    w->count -= 8;
+  }
+}
+
+static unsigned reverse(unsigned x, unsigned n) {
+  x = ((x & 0x5555) << 1) | ((x & 0xaaaa) >> 1);
+  x = ((x & 0x3333) << 2) | ((x & 0xcccc) >> 2);
+  x = ((x & 0x0f0f) << 4) | ((x & 0xf0f0) >> 4);
+  return (((x & 255) << 8) | (x >> 8)) >> (16 - n);
+}
+
+static void fixed_code(Writer *w, unsigned v) {
+  unsigned n = v < 144 ? 8 : v < 256 ? 9 : v < 280 ? 7 : 8;
+  unsigned x = v < 144 ? v + 48 : v < 256 ? v + 256 : v < 280 ? v - 256 : v - 88;
+  send_bits(w, reverse(x, n), n);
+}
+
+static void match_code(Writer *w, unsigned len, unsigned distance) {
+  static const unsigned base[] = {3,  4,  5,  6,   7,   8,   9,   10,  11, 13,
+                                  15, 17, 19, 23,  27,  31,  35,  43,  51, 59,
+                                  67, 83, 99, 115, 131, 163, 195, 227, 258};
+  unsigned code = 0;
+  while (code < 28 && len >= base[code + 1]) {
+    code++;
+  }
+  fixed_code(w, 257 + code);
+  if (code >= 8 && code < 28) {
+    send_bits(w, len - base[code], code / 4 - 1);
+  }
+  unsigned d = distance - 1, extra = 0;
+  while ((d >> extra) >= 4) {
+    extra++;
+  }
+  send_bits(w, reverse((d >> extra) + extra * 2, 5), 5);
+  if (extra) {
+    send_bits(w, d & ((1u << extra) - 1), extra);
+  }
+}
+
+static void extension(Writer *w, size_t len) {
+  if (len < 15) {
+    return;
+  }
+  len -= 15;
+  while (len >= 255) {
+    *w->p++ = 255;
+    len -= 255;
+  }
+  *w->p++ = len;
+}
+
+static void sequence(Writer *w, const uint8_t *p, size_t literals, unsigned distance,
+                     size_t match) {
+  *w->p++ = (literals < 15 ? literals : 15) * 16 + (match < 15 ? match : 15);
+  extension(w, literals);
+  memcpy(w->p, p, literals);
+  w->p += literals;
+  if (distance) {
+    *w->p++ = distance;
+    *w->p++ = distance >> 8;
+    extension(w, match);
+  }
+}
+
+/* One hash probe per position at default speed. Longer matches skip the entire run. */
+uint8_t *zc_compress(ZcFormat format, const uint8_t *p, size_t size, int level,
+                     size_t *length) {
+  if (size > (SIZE_MAX - 64) / 2 || size > UINT32_MAX) {
+    return NULL;
+  }
+  unsigned shift = level > 5 ? 16 : level > 0 && level < 4 ? 20 : 18;
+  uint32_t *table = calloc(1u << (32 - shift), sizeof *table);
+  uint8_t *out = malloc(size * 2 + 64);
+  if (!out || !table) {
+    free(out);
+    free(table);
+    return NULL;
+  }
+  Writer w = {.p = out};
+  int lz4 = format == ZC_LZ4;
+  if (lz4) {
+    write32(out, size);
+    w.p += 4;
+  } else {
+    if (format == ZC_ZLIB) {
+      *w.p++ = 0x78;
+      *w.p++ = 0x01;
+    }
+    if (format == ZC_GZIP) {
+      memcpy(out, "\x1f\x8b\x08\0\0\0\0\0\0\xff", 10);
+      w.p += 10;
+    }
+    send_bits(&w, 3, 3);
+  }
+  size_t start = 0, i = 0;
+  while (size - i >= (lz4 ? 12u : 4u) && level != 0) {
+    uint32_t word = read32(p + i);
+    unsigned slot = (word * 2654435761u) >> shift;
+    size_t prev = table[slot] - 1u;
+    table[slot] = i + 1;
+    if (prev < i && i - prev <= (lz4 ? 65535u : 32768u) && read32(p + prev) == word) {
+      size_t count = 4, max = lz4 ? size - i - 5 : size - i;
+      if (!lz4 && max > 258) {
+        max = 258;
+      }
+      while (count + 8 <= max && !memcmp(p + prev + count, p + i + count, 8)) {
+        count += 8;
+      }
+      while (count < max && p[prev + count] == p[i + count]) {
+        count++;
+      }
+      if (lz4) {
+        sequence(&w, p + start, i - start, i - prev, count - 4);
+      } else {
+        match_code(&w, count, i - prev);
+      }
+      i += count;
+      start = i;
+    } else {
+      if (!lz4) {
+        fixed_code(&w, p[i]);
+      }
+      i++;
+    }
+  }
+  free(table);
+  if (lz4) {
+    sequence(&w, p + start, size - start, 0, 0);
+  } else {
+    while (i < size) {
+      fixed_code(&w, p[i++]);
+    }
+    fixed_code(&w, 256);
+    if (w.count) {
+      *w.p++ = w.pending;
+    }
+    if (format == ZC_ZLIB) {
+      unsigned sum = adler(p, size);
+      for (unsigned j = 0; j < 4; j++) {
+        *w.p++ = sum >> (24 - 8 * j);
+      }
+    }
+    if (format == ZC_GZIP) {
+      write32(w.p, ziran_zip_crc32(0, p, size));
+      write32(w.p + 4, size);
+      w.p += 8;
+    }
+  }
+  *length = w.p - out;
+  return out;
+}
+
+static int extend(const uint8_t **p, const uint8_t *end, size_t *length) {
+  if (*length != 15) {
+    return 1;
+  }
+  unsigned x;
+  do {
+    if (*p == end || *length > SIZE_MAX - 255) {
+      return 0;
+    }
+    x = *(*p)++;
+    *length += x;
+  } while (x == 255);
+  return 1;
+}
+
+static int un_lz4(uint8_t *out, size_t cap, const uint8_t *p, const uint8_t *end) {
+  size_t pos = 0;
+  while (p < end) {
+    unsigned token = *p++;
+    size_t len = token >> 4, match = token & 15;
+    if (!extend(&p, end, &len) || len > (size_t)(end - p) || len > cap - pos) {
+      return 0;
+    }
+    memcpy(out + pos, p, len);
+    p += len;
+    pos += len;
+    if (p == end) {
+      return pos == cap;
+    }
+    if (end - p < 2) {
+      return 0;
+    }
+    unsigned d = p[0] | p[1] << 8;
+    p += 2;
+    if (!d || d > pos || !extend(&p, end, &match) || cap - pos < 4 ||
+        match > cap - pos - 4) {
+      return 0;
+    }
+    match += 4;
+    if (d >= match) {
+      memcpy(out + pos, out + pos - d, match);
+      pos += match;
+    } else {
+      while (match--) {
+        out[pos] = out[pos - d];
+        pos++;
+      }
+    }
+  }
+  return 0;
+}
+
+typedef struct {
+  uint8_t *data;
+  size_t size, cap, limit;
+} Output;
+
+static int append(void *context, const uint8_t *bytes, size_t size) {
+  Output *o = context;
+  if (size > o->limit - o->size) {
+    return 0;
+  }
+  if (size > o->cap - o->size) {
+    size_t cap = o->size + size;
+    if (cap <= o->limit / 2) {
+      cap *= 2;
+    }
+    uint8_t *p = realloc(o->data, cap);
+    if (!p) {
+      return 0;
+    }
+    o->data = p;
+    o->cap = cap;
+  }
+  memcpy(o->data + o->size, bytes, size);
+  o->size += size;
+  return 1;
+}
+
+uint8_t *zc_decompress(ZcFormat format, const uint8_t *p, size_t size, size_t limit,
+                       size_t *length) {
+  if (format == ZC_LZ4) {
+    if (size < 5 || read32(p) > limit) {
+      return NULL;
+    }
+    size_t count = read32(p);
+    uint8_t *out = malloc(count ? count : 1);
+    if (out && un_lz4(out, count, p + 4, p + size)) {
+      *length = count;
+      return out;
+    }
+    free(out);
+    return NULL;
+  }
+  const uint8_t *end = p + size;
+  if (format == ZC_ZLIB) {
+    if (size < 6 || (p[0] & 15) != 8 || p[0] > 120 || (p[1] & 32) ||
+        (p[0] * 256 + p[1]) % 31) {
+      return NULL;
+    }
+    p += 2;
+    end -= 4;
+  }
+  if (format == ZC_GZIP) {
+    if (size < 18 || memcmp(p, "\x1f\x8b\x08", 3) || (p[3] & 224)) {
+      return NULL;
+    }
+    unsigned flags = p[3];
+    const uint8_t *header = p;
+    p += 10;
+    end -= 8;
+    if (flags & 4) {
+      if (end - p < 2) {
+        return NULL;
+      }
+      unsigned len = p[0] | p[1] << 8;
+      p += 2;
+      if (end - p < len) {
+        return NULL;
+      }
+      p += len;
+    }
+    for (unsigned bit = 8; bit <= 16; bit *= 2) {
+      if (flags & bit) {
+        const uint8_t *term = memchr(p, 0, end - p);
+        if (!term) {
+          return NULL;
+        }
+        p = term + 1;
+      }
+    }
+    if (flags & 2) {
+      if (end - p < 2 || (ziran_zip_crc32(0, header, p - header) & 65535) !=
+                             (unsigned)(p[0] | p[1] << 8)) {
+        return NULL;
+      }
+      p += 2;
+    }
+  }
+  Output o = {.data = malloc(1), .limit = limit};
+  if (!o.data) {
+    return NULL;
+  }
+  int ok = ziran_zip_inflate(p, end - p, SIZE_MAX, append, &o) == 1;
+  if (ok && format == ZC_GZIP) {
+    ok = read32(end + 4) == o.size && read32(end) == ziran_zip_crc32(0, o.data, o.size);
+  }
+  if (ok && format == ZC_ZLIB) {
+    ok = adler(o.data, o.size) ==
+         ((unsigned)end[0] << 24 | end[1] << 16 | end[2] << 8 | end[3]);
+  }
+  if (!ok) {
+    free(o.data);
+    return NULL;
+  }
+  *length = o.size;
+  return o.data;
+}
