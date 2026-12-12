@@ -308,7 +308,7 @@ uint8_t *zc_decompress(ZcFormat format, const uint8_t *p, size_t size, size_t li
       }
       unsigned len = p[0] | p[1] << 8;
       p += 2;
-      if (end - p < len) {
+      if ((size_t)(end - p) < len) {
         return NULL;
       }
       p += len;
