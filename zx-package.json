@@ -1,6 +1,7 @@
 {
   "format": 1,
   "name": "ziran/zip",
+  "license": "BSD-3-Clause",
   "description": "Read ZIP archives and compress and decompress gzip data.",
   "dependencies": {
     "ziran/bytes": "9ca779eb60b6639315c2e7a094849ba70ef20a4a",
@@ -22,5 +23,6 @@
     "include": [
       "files.c", "codecs.h", "deflate.h", "archive.h"
     ]
-  }
+  },
+  "assets": ["LICENSE"]
 }
