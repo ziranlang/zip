@@ -1,6 +1,22 @@
 # ZIP
 
-Read ZIP archives and extract their files.
+Read ZIP archives, extract files and work with gzip data.
+
+## Gzip buffers
+
+Map `node:zlib` to `ziran/zip/zlib` for `gzip`, `gunzip`, `gzipSync` and
+`gunzipSync`. These accept a UTF-8 string or `Uint8Array` and return a Buffer
+through a callback or as a synchronous result. `ziran/process/util` can
+promisify the callback functions. They schedule the codec on the promise
+queue and do the work on the calling thread.
+
+`level` selects the compression effort from 0 to 9 or the default of -1.
+The compressor uses fixed Huffman codes. Compressed bytes can differ from
+Node's output. The decoder checks the checksum and size of each gzip member,
+including concatenated members. `maxOutputLength` bounds the combined result.
+This entry works on whole buffers. Streams and Zstandard remain unsupported.
+
+## ZIP archives
 
 `open(root, name)` from `ziran/zip/zip` reads a regular archive previously
 copied into the caller's private directory. Check `ready()` and `error()`,

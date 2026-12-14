@@ -1,12 +1,17 @@
 {
   "format": 1,
   "name": "ziran/zip",
-  "description": "Read ZIP archives and extract their files.",
+  "description": "Read ZIP archives and compress and decompress gzip data.",
   "dependencies": {
-    "ziran/files": "c1b9bb0ec0fb0f08df5f8a24d1d707edaed485f0",
-    "ziran/text": "726cfd92f015fd47efad7687785cb2ea6ff74f71"
+    "ziran/bytes": "9ca779eb60b6639315c2e7a094849ba70ef20a4a",
+    "ziran/files": "9d7eacc0334eba920dd9708930f22da10ad88902",
+    "ziran/text": "56c7647be23cb0254c7874e3fb62ad4cdf594485"
   },
   "entries": {
+    "zlib": {
+      "source": "zlib.c",
+      "kind": "library"
+    },
     "zip": {
       "source": "zip.ts",
       "kind": "library"

@@ -217,8 +217,9 @@ static int dynamic(Inflate *stream, Huffman *literal, Huffman *distance) {
          tree(distance, lengths + literals, distances, 0);
 }
 
-int ziran_zip_inflate(const unsigned char *input, size_t length, size_t expected,
-                      ZiranZipChunk chunk, void *state) {
+ZIRAN_ZIP_API int ziran_zip_inflate_member(const unsigned char *input, size_t length,
+                                           size_t expected, ZiranZipChunk chunk,
+                                           void *state, size_t *consumed) {
   Inflate stream = {.input = input,
                     .length = length,
                     .expected = expected,
@@ -263,14 +264,23 @@ int ziran_zip_inflate(const unsigned char *input, size_t length, size_t expected
       }
     }
   } while (!last);
-  if (stream.offset != length ||
+  if ((!consumed && stream.offset != length) ||
       (expected != SIZE_MAX && stream.produced != expected)) {
     return 0;
+  }
+  if (consumed) {
+    *consumed = stream.offset;
   }
   return !stream.used || !chunk || chunk(state, stream.output, stream.used) ? 1 : -1;
 }
 
-uint32_t ziran_zip_crc32(uint32_t crc, const unsigned char *bytes, size_t length) {
+ZIRAN_ZIP_API int ziran_zip_inflate(const unsigned char *input, size_t length,
+                                    size_t expected, ZiranZipChunk chunk, void *state) {
+  return ziran_zip_inflate_member(input, length, expected, chunk, state, NULL);
+}
+
+ZIRAN_ZIP_API uint32_t ziran_zip_crc32(uint32_t crc, const unsigned char *bytes,
+                                       size_t length) {
   static uint32_t table[256];
   static int initialized;
   if (!initialized) {
