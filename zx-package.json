@@ -4,9 +4,9 @@
   "license": "BSD-3-Clause",
   "description": "Read ZIP archives and compress and decompress gzip data.",
   "dependencies": {
-    "ziran/bytes": "9ca779eb60b6639315c2e7a094849ba70ef20a4a",
-    "ziran/files": "9d7eacc0334eba920dd9708930f22da10ad88902",
-    "ziran/text": "56c7647be23cb0254c7874e3fb62ad4cdf594485"
+    "ziran/bytes": "7d11031676f28a22395102a3e73fc5aca0515d03",
+    "ziran/files": "1cc92c4d589d38db5cb8877e7147389dfcbadc55",
+    "ziran/text": "fe06995cf931b3dce7a061fb1d46179d43eb69f1"
   },
   "entries": {
     "zlib": {
