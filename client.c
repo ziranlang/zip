@@ -1,6 +1,6 @@
 #include "archive.c"
 #include "deflate.c"
-#include "../../src/zx/sha256.h"
+#include <ziran_sha256.h>
 
 #include <math.h>
 #include <ziran_value.h>
