@@ -117,11 +117,8 @@ static zx_value operation(int decompress) {
 }
 
 static void zx_module_init(void) {
-  zxv_types("./zlib.types.d.ts");
-  zxv_export("gzipSync", zxv_bind(transform, zxv_boolean(0)),
-             "(data: ZlibInput, options?: ZlibOptions) => Buffer");
-  zxv_export("gunzipSync", zxv_bind(transform, zxv_boolean(1)),
-             "(data: ZlibInput, options?: ZlibOptions) => Buffer");
-  zxv_export("gzip", operation(0), "ZlibOperation");
-  zxv_export("gunzip", operation(1), "ZlibOperation");
+  zxv_export("gzipSync", zxv_bind(transform, zxv_boolean(0)));
+  zxv_export("gunzipSync", zxv_bind(transform, zxv_boolean(1)));
+  zxv_export("gzip", operation(0));
+  zxv_export("gunzip", operation(1));
 }
