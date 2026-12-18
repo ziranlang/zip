@@ -1,7 +1,24 @@
 // Generated from the ZX01 image descriptor table.
-export const gunzip: any;
-export const gzip: any;
+export interface ZlibOptions {
+  level?: number;
+  maxOutputLength?: number;
+}
 
-export declare function gunzipSync(...args: any[]): any;
+export type ZlibInput = string | Uint8Array;
+export type ZlibCallback = (arg0: any, arg1: Uint8Array) => void;
 
-export declare function gzipSync(...args: any[]): any;
+export declare function gunzip(
+  arg0: ZlibInput,
+  arg1: ZlibOptions,
+  arg2: ZlibCallback
+): void;
+
+export declare function gzip(
+  arg0: ZlibInput,
+  arg1: ZlibOptions,
+  arg2: ZlibCallback
+): void;
+
+export declare function gunzipSync(arg0: ZlibInput, arg1?: ZlibOptions): Uint8Array;
+
+export declare function gzipSync(arg0: ZlibInput, arg1?: ZlibOptions): Uint8Array;

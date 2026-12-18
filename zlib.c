@@ -116,7 +116,41 @@ static zx_value operation(int decompress) {
   return fn;
 }
 
+/* Declared public types beside the exports. C's own scalars carry the
+ * types: double is number, char pointers are strings, bare zx_value is
+ * any; the annotations cover what C has no word for. The gzip callbacks
+ * accept either (data, callback) or (data, options, callback); the
+ * declared vocabulary carries one signature, so the full form is spelled
+ * and __promisify__ stays a runtime property. */
+typedef struct ZlibOptions {
+  ZX_OPTIONAL double level;
+  ZX_OPTIONAL double maxOutputLength;
+} ZlibOptions;
+
+typedef union ZlibInput {
+  const char *u0;
+  ZX_BYTES zx_value u1;
+} ZlibInput;
+
+typedef void ZlibCallback(
+    zx_value error,
+    ZX_BYTES zx_value value
+);
+
+ZX_BYTES zx_value gzipSync(
+    ZlibInput data,
+    ZX_OPTIONAL ZlibOptions options
+);
+ZX_BYTES zx_value gunzipSync(
+    ZlibInput data,
+    ZX_OPTIONAL ZlibOptions options
+);
+
+void gzip(ZlibInput data, ZlibOptions options, ZlibCallback callback);
+void gunzip(ZlibInput data, ZlibOptions options, ZlibCallback callback);
+
 static void zx_module_init(void) {
+  zxv_declared_public();
   zxv_export("gzipSync", zxv_bind(transform, zxv_boolean(0)));
   zxv_export("gunzipSync", zxv_bind(transform, zxv_boolean(1)));
   zxv_export("gzip", operation(0));
