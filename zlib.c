@@ -44,7 +44,7 @@ static zx_value transform(zx_value unpack, zx_value args) {
   int level = (int)option(options, "level", -1, -1, 9);
   size_t limit = (size_t)option(options, "maxOutputLength", UINT32_MAX, 1, UINT32_MAX);
   if (zxv_is_string(data)) {
-    data = zxv_call2(zxv_import("../bytes/buffer.c", "zx_buffer_from"), data,
+    data = zxv_call2(zxv_import("ziran/bytes/buffer.c", "zx_buffer_from"), data,
                      zxv_undefined());
   }
   size_t size = (size_t)zxv_length(data);
@@ -80,7 +80,7 @@ static zx_value transform(zx_value unpack, zx_value args) {
     zxv_set(result, zxv_number(i), zxv_number(output[i]));
   }
   free(output);
-  return zxv_call1(zxv_import("../bytes/buffer.c", "zx_buffer_wrap"), result);
+  return zxv_call1(zxv_import("ziran/bytes/buffer.c", "zx_buffer_wrap"), result);
 }
 
 static zx_value run(zx_value job, zx_value args) {
