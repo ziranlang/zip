@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Pin `files a339c98d`.
+
 - Pin Files and Text to the latest committed sibling revisions.
 
 - Align the files dependency with folder browsing so a single application can
