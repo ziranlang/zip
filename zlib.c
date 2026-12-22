@@ -162,6 +162,14 @@ void gzip(ZlibInput data, ZlibOptions options, ZlibCallback callback);
 void gunzip(ZlibInput data, ZlibOptions options, ZlibCallback callback);
 
 static void zx_module_init(void) {
+  zxv_type_source(
+      "type ZlibCallback = (error: { name: string; message: string; stack?: string; } | null, value: Uint8Array) => void;\n"
+      "export interface ZlibOperation { (data: ZlibInput, options: ZlibOptions, "
+      "callback: ZlibCallback): void; (data: ZlibInput, callback: ZlibCallback): void; "
+      "__promisify__: (data: ZlibInput, options?: ZlibOptions) => Promise<Uint8Array>; "
+      "}\n"
+      "export declare const gzip: ZlibOperation;\n"
+      "export declare const gunzip: ZlibOperation;\n");
   zxv_declared_public();
   zxv_export("gzipSync", zxv_bind(transform, zxv_boolean(0)));
   zxv_export("gunzipSync", zxv_bind(transform, zxv_boolean(1)));

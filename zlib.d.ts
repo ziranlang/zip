@@ -1,5 +1,16 @@
 // Generated from the ZX01 image descriptor table.
-export type ZlibCallback = (arg0: any, arg1: Uint8Array) => void;
+export type ZlibOperation = (((
+  arg0: ZlibInput,
+  arg1: ZlibOptions,
+  arg2: ZlibCallback
+) => void) & {
+  __promisify__: (arg0: ZlibInput, arg1?: ZlibOptions) => Promise<Uint8Array>;
+}) &
+  ((arg0: ZlibInput, arg1: ZlibCallback) => void);
+export type ZlibCallback = (
+  arg0: { name: string; message: string; stack?: string } | null,
+  arg1: Uint8Array
+) => void;
 
 export interface ZlibOptions {
   level?: number;
@@ -7,18 +18,8 @@ export interface ZlibOptions {
 }
 
 export type ZlibInput = string | Uint8Array;
-
-export declare function gunzip(
-  arg0: ZlibInput,
-  arg1: ZlibOptions,
-  arg2: ZlibCallback
-): void;
-
-export declare function gzip(
-  arg0: ZlibInput,
-  arg1: ZlibOptions,
-  arg2: ZlibCallback
-): void;
+export declare const gunzip: ZlibOperation;
+export declare const gzip: ZlibOperation;
 
 export declare function gunzipSync(arg0: ZlibInput, arg1?: ZlibOptions): Uint8Array;
 
