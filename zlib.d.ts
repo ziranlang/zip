@@ -1,11 +1,12 @@
 // Generated from the ZX01 image descriptor table.
+export type ZlibCallback = (arg0: any, arg1: Uint8Array) => void;
+
 export interface ZlibOptions {
   level?: number;
   maxOutputLength?: number;
 }
 
 export type ZlibInput = string | Uint8Array;
-export type ZlibCallback = (arg0: any, arg1: Uint8Array) => void;
 
 export declare function gunzip(
   arg0: ZlibInput,
