@@ -88,13 +88,24 @@ static zx_value run(zx_value job, zx_value args) {
   return transform(argument(job, 0), argument(job, 1));
 }
 
-static zx_value promised(zx_value unpack, zx_value args) {
-  zx_value job = zxv_bind(run, zxv_list(unpack, args));
-  return zxv_method1(zxv_promise_resolve(zxv_undefined()), "then", job);
+static zx_value settle(zx_value result, zx_value unpack, zx_value args) {
+  zx_value outcome = zxv_protect(zxv_bind(run, zxv_list(unpack, args)));
+  zxv_awaitable_settle(result, argument(outcome, 1), !zxv_truth(argument(outcome, 0)));
+  return zxv_undefined();
 }
 
-static zx_value completed(zx_value callback, zx_value args) {
-  return zxv_call2(callback, zxv_null(), argument(args, 0));
+static zx_value promised(zx_value unpack, zx_value args) {
+  zx_value result = zxv_awaitable_new();
+  zxv_job_enqueue(zxv_callback(settle), zxv_list(result, unpack, args));
+  return result;
+}
+
+static zx_value completed(zx_value callback, zx_value value) {
+  return zxv_call2(callback, zxv_null(), value);
+}
+
+static zx_value failed(zx_value callback, zx_value error) {
+  return zxv_call1(callback, error);
 }
 
 static zx_value callback_api(zx_value unpack, zx_value args) {
@@ -105,7 +116,8 @@ static zx_value callback_api(zx_value unpack, zx_value args) {
   if (!zxv_equal(zxv_typeof(callback), text("function"))) {
     fail(zxv_type_error(text("Expected a callback function")), "ERR_INVALID_ARG_TYPE");
   }
-  zxv_method2(promised(unpack, args), "then", zxv_bind(completed, callback), callback);
+  zxv_awaitable_react(promised(unpack, args), zxv_callback(completed),
+                      zxv_callback(failed), callback);
   return zxv_undefined();
 }
 
