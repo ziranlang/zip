@@ -284,7 +284,7 @@ int zip_writer_write(ZipWriter *writer, const unsigned char *bytes, size_t lengt
   return 1;
 }
 
-int zip_writer_finish(ZipWriter *writer) {
+int zip_writer_finish(ZipWriter *writer, int sync) {
   if (writer->closed || writer->finished) {
     return 0;
   }
@@ -293,14 +293,15 @@ int zip_writer_finish(ZipWriter *writer) {
     return writer_fail(writer);
   }
   if (!writer->exclusive) {
-    if (!files_writer_finish(writer->publisher, NULL, 0)) {
+    if (sync ? !files_writer_finish(writer->publisher, NULL, 0)
+             : !files_writer_publish(writer->publisher, NULL, 0)) {
       return writer_fail(writer);
     }
     writer->finished = 1;
     return 1;
   }
 #ifdef _WIN32
-  if (!FlushFileBuffers(writer->file)) {
+  if (sync && !FlushFileBuffers(writer->file)) {
     return writer_fail(writer);
   }
   CloseHandle(writer->file);
@@ -310,7 +311,7 @@ int zip_writer_finish(ZipWriter *writer) {
   writer->directory = INVALID_HANDLE_VALUE;
   return 1;
 #else
-  if (fsync(writer->file) != 0) {
+  if (sync && fsync(writer->file) != 0) {
     return writer_fail(writer);
   }
   if (close(writer->file) != 0) {
@@ -318,7 +319,7 @@ int zip_writer_finish(ZipWriter *writer) {
     return writer_fail(writer);
   }
   writer->file = -1;
-  if (fsync(writer->directory) != 0) {
+  if (sync && fsync(writer->directory) != 0) {
     return writer_fail(writer);
   }
   writer->finished = 1;
@@ -366,7 +367,8 @@ static ZxValue finish_value(ZxRuntime *r, ZxValue self, const ZxValue *args,
                             size_t count) {
   (void)r;
   (void)self;
-  return zx_boolean(zip_writer_finish(get_writer(args, count)));
+  int sync = count < 2 || args[1].type != ZX_BOOLEAN || args[1].number;
+  return zx_boolean(zip_writer_finish(get_writer(args, count), sync));
 }
 
 static ZxValue abort_value(ZxRuntime *r, ZxValue self, const ZxValue *args,

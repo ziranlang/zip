@@ -19,7 +19,15 @@ export interface Archive {
   entries: () => Entry[];
   readText: (entry: string, maxBytes?: number) => string;
   readBytes: (entry: string, maxBytes?: number) => number[];
-  extract: (entry: string, root: string, name: string) => void;
+  /** Writes the entry into a new file. Each file is on the disk before the next one starts,
+      which is slow for many: with sync false a power cut can still damage them, so only
+      where they can be unpacked again. */
+  extract: (
+    entry: string,
+    root: string,
+    name: string,
+    options?: { sync?: boolean }
+  ) => void;
   /** Verify the declared size, CRC-32 and expected SHA-256 in bounded chunks. */
   checkEntry: (entry: string, size: number, sha256: string) => boolean;
   /** Atomically replace a private file after the same verification. */

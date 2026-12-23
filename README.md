@@ -72,7 +72,8 @@ supplies types and forwards calls.
 `open` and `create` use the explicit `zip.files` host service, on native, Android, Windows
 and browser hosts. There the same C99 code reads and writes the file itself, so that the
 bytes of a large archive never pass through the program. `extract` and `extractChecked`
-write durable files. The module starts no services.
+write durable files; `extract(entry, root, name, { sync: false })` doesn't wait for the
+disk and suits many files that can be unpacked again. The module starts no services.
 
 ## From C
 

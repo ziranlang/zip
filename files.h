@@ -21,7 +21,8 @@ typedef struct ZipWriter ZipWriter;
 ZipWriter *zip_writer_open(const char *root, const char *name, size_t size, int replace,
                            char *error, size_t error_size);
 int zip_writer_write(ZipWriter *writer, const unsigned char *bytes, size_t length);
-int zip_writer_finish(ZipWriter *writer);
+/* Without SYNC a power cut soon afterwards can still damage the file. */
+int zip_writer_finish(ZipWriter *writer, int sync);
 void zip_writer_abort(ZipWriter *writer);
 void zip_writer_dispose(ZipWriter *writer);
 

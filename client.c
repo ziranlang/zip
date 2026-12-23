@@ -292,7 +292,10 @@ static zx_value extract(zx_value context, zx_value arguments) {
   Checked checked = {.hash = zx_sha256_begin(), .writer = writer};
   int valid = ziran_zip_stream(&archive, index, write_chunk, &checked);
   if (valid) {
-    valid = zxv_truth(zxv_call0(get(writer, "finish")));
+    zx_value options = zxv_get(arguments, zxv_number(3));
+    int sync = zxv_equal(options, zxv_undefined()) ||
+               !zxv_equal(get(options, "sync"), zxv_boolean(0));
+    valid = zxv_truth(zxv_call1(get(writer, "finish"), zxv_boolean(sync)));
   }
   zxv_call0(get(writer, "abort"));
   dispose(context, &archive, input, 0);

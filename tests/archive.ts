@@ -1,6 +1,6 @@
 import { print } from "ziran";
 import { workspace } from "ziran/files/workspace";
-import { create, open } from "ziran/zip/zip";
+import { beginBytes, create, open } from "ziran/zip/zip";
 
 /* Writes an archive from files and texts, reads it back and refuses what is wrong. */
 function check(what: string, value: boolean) {
@@ -66,11 +66,15 @@ refused("text limit", "text exceeds its byte limit", () =>
 refused("absent", "entry is absent", () => archive.readText("diary"));
 check("still ready", archive.ready());
 archive.extract("diary/photos/1.jpg", root, "copy.jpg");
+archive.extract("diary/photos/1.jpg", root, "quick.jpg", { sync: false });
 const left = folder.open("photo.jpg", 200000);
 const right = folder.open("copy.jpg", 200000);
+const quick = folder.open("quick.jpg", 200000);
 check("copy size", right.size() === 150000);
 for (let at = 0; at < 150000; at += 50000) {
-  check("copy", left.read(at, 50000).join() === right.read(at, 50000).join());
+  const piece = left.read(at, 50000).join();
+  check("copy", piece === right.read(at, 50000).join());
+  check("quick copy", piece === quick.read(at, 50000).join());
 }
 refused("exists", "destination exists", () =>
   archive.extract("diary/photos/1.jpg", root, "copy.jpg")
@@ -117,8 +121,17 @@ check(
     .list()
     .map((file) => file.name)
     .sort()
-    .join() === "copy.jpg,made.zip,photo.jpg"
+    .join() === "copy.jpg,made.zip,photo.jpg,quick.jpg"
 );
+
+// The same archive from memory.
+const file = folder.open("made.zip", 1000000);
+const buffer = beginBytes(file.size());
+for (let at = 0; at < file.size(); at += 65536) {
+  buffer?.append(file.read(at, 65536));
+}
+buffer?.finish()?.extract("diary/photos/1.jpg", root, "memory.jpg", { sync: false });
+check("from memory", folder.open("memory.jpg", 200000).size() === 150000);
 
 check("read limit", !open(root, "made.zip", { maxBytes: 1000 }).ready());
 check("entry limit", !open(root, "made.zip", { maxEntries: 4 }).ready());

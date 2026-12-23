@@ -241,6 +241,13 @@ static ZipWriter *entry_writer(ZxRuntime *r, ZxValue root, ZxValue name, size_t 
   return writer;
 }
 
+/* Whether the options leave out { sync: false }. */
+static int syncing(ZxRuntime *r, ZxValue options) {
+  ZxValue sync =
+      options.type == ZX_OBJECT ? zx_get(r, options, zx_utf8(r, "sync")) : zx_void();
+  return sync.type != ZX_BOOLEAN || sync.number;
+}
+
 static ZxValue extract(ZxRuntime *r, ZxValue self, const ZxValue *args, size_t count) {
   (void)self;
   Reader *reader = ready_reader(r, args, count);
@@ -258,7 +265,7 @@ static ZxValue extract(ZxRuntime *r, ZxValue self, const ZxValue *args, size_t c
     fail(r, error);
   }
   int valid = ziran_zip_stream(&reader->archive, at, checked_chunk, &checked) &&
-              zip_writer_finish(checked.writer);
+              zip_writer_finish(checked.writer, syncing(r, argument(args, count, 4)));
   zip_writer_dispose(checked.writer);
   if (!valid) {
     fail(r, "cannot durably write the complete entry");
@@ -290,7 +297,7 @@ static int check(ZxRuntime *r, const ZxValue *args, size_t count, int writing) {
   zx_sha256_finish(checked.hash, actual);
   valid = valid && files_word(digest, actual);
   if (checked.writer) {
-    valid = valid && zip_writer_finish(checked.writer);
+    valid = valid && zip_writer_finish(checked.writer, 1);
     zip_writer_dispose(checked.writer);
   }
   return valid;
