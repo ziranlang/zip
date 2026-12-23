@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Files extracted to a browser library survive a page reload.
+
 - `extract` takes `{ sync: false }`, which unpacks many files several times faster.
 - Write archives straight into a file with `create`, and read them in place with `open`:
   up to 2 GiB and 65,535 entries when the caller allows it.

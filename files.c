@@ -319,7 +319,13 @@ int zip_writer_finish(ZipWriter *writer, int sync) {
     return writer_fail(writer);
   }
   writer->file = -1;
+#ifdef __EMSCRIPTEN__
+  /* Exclusive extraction bypasses FilesWriter. Closing its descriptor only
+     updates the in-memory file, so wait for the browser transaction too. */
+  if (sync && !files_web_library_commit()) {
+#else
   if (sync && fsync(writer->directory) != 0) {
+#endif
     return writer_fail(writer);
   }
   writer->finished = 1;
