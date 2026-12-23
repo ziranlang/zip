@@ -63,3 +63,9 @@ handle regular files and durable writers; they contain no archive algorithms.
 `beginBytes`, entry reads and `checkEntry` need no filesystem provider. Published
 packages contain ZX and declarations plus the filesystem host source, without
 the algorithm implementation sources. The module starts no services.
+
+## From C
+
+`archive.h` reads an archive from memory and `build.h` builds one. Both are plain C99.
+`ziran_zip_parse_limited` takes another size limit than 64 MiB. Built archives carry a
+fixed date, so equal input gives equal bytes. `python3 tests/run.py` checks them.

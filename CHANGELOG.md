@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Build ZIP archives in memory from C with `build.h`, and let C readers set the size limit.
+
 - Pin `files a339c98d`.
 
 - Pin Files and Text to the latest committed sibling revisions.

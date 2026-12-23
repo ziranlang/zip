@@ -183,8 +183,8 @@ static int central_entry(ZiranZipArchive *archive, size_t index, size_t *offset,
     return failure(archive, "invalid directory entry");
   }
   *total += entry->size;
-  if (entry->size > ZIRAN_ZIP_BYTE_LIMIT ||
-      entry->compressed_size > ZIRAN_ZIP_BYTE_LIMIT || *total > ZIRAN_ZIP_BYTE_LIMIT ||
+  if (entry->size > archive->limit || entry->compressed_size > archive->limit ||
+      *total > archive->limit ||
       (uint64_t)entry->size >
           (uint64_t)entry->compressed_size * ZIRAN_ZIP_RATIO_LIMIT ||
       (entry->method == 0 && entry->size != entry->compressed_size)) {
@@ -210,11 +210,19 @@ static int central_entry(ZiranZipArchive *archive, size_t index, size_t *offset,
 
 int ziran_zip_parse(ZiranZipArchive *archive, const unsigned char *bytes,
                     size_t length) {
+  return ziran_zip_parse_limited(archive, bytes, length, ZIRAN_ZIP_BYTE_LIMIT);
+}
+
+int ziran_zip_parse_limited(ZiranZipArchive *archive, const unsigned char *bytes,
+                            size_t length, uint32_t limit) {
   ziran_zip_clear(archive);
   archive->bytes = bytes;
   archive->length = length;
-  if (!bytes || length < 22 || length > ZIRAN_ZIP_BYTE_LIMIT) {
-    return failure(archive, "archive is truncated or exceeds 64 MiB");
+  archive->limit = limit;
+  if (!bytes || length < 22 || length > limit) {
+    return failure(archive, limit == ZIRAN_ZIP_BYTE_LIMIT
+                                ? "archive is truncated or exceeds 64 MiB"
+                                : "archive is truncated or too large");
   }
   size_t minimum = length > 65557 ? length - 65557 : 0;
   size_t end = length - 22;

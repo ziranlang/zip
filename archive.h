@@ -27,6 +27,7 @@ typedef struct {
   size_t length;
   ZiranZipEntry *entries;
   size_t count;
+  uint32_t limit;
   char error[192];
 } ZiranZipArchive;
 
@@ -34,6 +35,10 @@ typedef struct {
    cleared normally. Errors describe malformed or unsupported archives. */
 int ziran_zip_parse(ZiranZipArchive *archive, const unsigned char *bytes,
                     size_t length);
+/* The same with another limit in place of ZIRAN_ZIP_BYTE_LIMIT, for the archive as
+   well as for all its files together. */
+int ziran_zip_parse_limited(ZiranZipArchive *archive, const unsigned char *bytes,
+                            size_t length, uint32_t limit);
 void ziran_zip_clear(ZiranZipArchive *archive);
 
 /* Returns owned bytes only after validating the complete stream and CRC.
