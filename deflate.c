@@ -10,15 +10,26 @@ typedef struct {
   size_t produced, expected, used;
   ZiranZipChunk chunk;
   void *state;
+  ZiranZipInput more;
+  void *source;
 } Inflate;
 
 typedef struct {
   unsigned short count[16], symbols[288];
 } Huffman;
 
+/* Whether there is another byte of input. */
+static int has_input(Inflate *stream) {
+  if (stream->offset == stream->length && stream->more) {
+    stream->offset = 0;
+    stream->length = stream->more(stream->source, &stream->input);
+  }
+  return stream->offset != stream->length;
+}
+
 static int bits(Inflate *stream, unsigned count) {
   while (stream->count < count) {
-    if (stream->offset == stream->length) {
+    if (!has_input(stream)) {
       return -1;
     }
     stream->bits |= (unsigned)stream->input[stream->offset++] << stream->count;
@@ -217,32 +228,28 @@ static int dynamic(Inflate *stream, Huffman *literal, Huffman *distance) {
          tree(distance, lengths + literals, distances, 0);
 }
 
-ZIRAN_ZIP_API int ziran_zip_inflate_member(const unsigned char *input, size_t length,
-                                           size_t expected, ZiranZipChunk chunk,
-                                           void *state, size_t *consumed) {
-  Inflate stream = {.input = input,
-                    .length = length,
-                    .expected = expected,
-                    .chunk = chunk,
-                    .state = state};
+/* CONSUMED takes the length of a member with bytes after it. */
+static int inflate_stream(Inflate *stream, size_t *consumed) {
   Huffman literal, distance;
   int last;
   do {
-    last = bits(&stream, 1);
-    int kind = bits(&stream, 2);
+    last = bits(stream, 1);
+    int kind = bits(stream, 2);
     if (last < 0 || kind < 0 || kind == 3) {
       return 0;
     }
     if (kind == 0) {
-      stream.bits = stream.count = 0;
-      int size = bits(&stream, 16), inverse = bits(&stream, 16);
+      stream->bits = stream->count = 0;
+      int size = bits(stream, 16), inverse = bits(stream, 16);
       if (size < 0 || inverse < 0 || ((unsigned)size ^ (unsigned)inverse) != 65535 ||
-          (size_t)size > stream.length - stream.offset ||
-          (size_t)size > stream.expected - stream.produced) {
+          (size_t)size > stream->expected - stream->produced) {
         return 0;
       }
       while (size--) {
-        int accepted = output(&stream, stream.input[stream.offset++]);
+        if (!has_input(stream)) {
+          return 0;
+        }
+        int accepted = output(stream, stream->input[stream->offset++]);
         if (accepted != 1) {
           return accepted;
         }
@@ -255,23 +262,48 @@ ZIRAN_ZIP_API int ziran_zip_inflate_member(const unsigned char *input, size_t le
         }
         tree(&literal, lengths, 288, 1);
         tree(&distance, lengths + 288, 32, 1);
-      } else if (!dynamic(&stream, &literal, &distance)) {
+      } else if (!dynamic(stream, &literal, &distance)) {
         return 0;
       }
-      int accepted = codes(&stream, &literal, &distance);
+      int accepted = codes(stream, &literal, &distance);
       if (accepted != 1) {
         return accepted;
       }
     }
   } while (!last);
-  if ((!consumed && stream.offset != length) ||
-      (expected != SIZE_MAX && stream.produced != expected)) {
+  if ((!consumed && has_input(stream)) ||
+      (stream->expected != SIZE_MAX && stream->produced != stream->expected)) {
     return 0;
   }
   if (consumed) {
-    *consumed = stream.offset;
+    *consumed = stream->offset;
   }
-  return !stream.used || !chunk || chunk(state, stream.output, stream.used) ? 1 : -1;
+  return !stream->used || !stream->chunk ||
+                 stream->chunk(stream->state, stream->output, stream->used)
+             ? 1
+             : -1;
+}
+
+ZIRAN_ZIP_API int ziran_zip_inflate_member(const unsigned char *input, size_t length,
+                                           size_t expected, ZiranZipChunk chunk,
+                                           void *state, size_t *consumed) {
+  Inflate stream = {.input = input,
+                    .length = length,
+                    .expected = expected,
+                    .chunk = chunk,
+                    .state = state};
+  return inflate_stream(&stream, consumed);
+}
+
+ZIRAN_ZIP_API int ziran_zip_inflate_from(ZiranZipInput input, void *source,
+                                         size_t expected, ZiranZipChunk chunk,
+                                         void *state) {
+  Inflate stream = {.expected = expected,
+                    .chunk = chunk,
+                    .state = state,
+                    .more = input,
+                    .source = source};
+  return inflate_stream(&stream, NULL);
 }
 
 ZIRAN_ZIP_API int ziran_zip_inflate(const unsigned char *input, size_t length,

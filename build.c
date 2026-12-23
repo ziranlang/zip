@@ -44,6 +44,22 @@ static unsigned char *put32(unsigned char *at, uint32_t value) {
   return put16(put16(at, value & 0xffff), value >> 16);
 }
 
+/* The archive itself: collected in memory, or handed on. */
+static void emit(ZiranZipBuild *build, const void *bytes, size_t length) {
+  if (!build->write) {
+    unsigned char *at =
+        room_for(build, &build->bytes, &build->length, &build->room, length);
+    if (at && length) {
+      memcpy(at, bytes, length);
+    }
+  } else if (build->failed || length > 0xffffffffu - build->length ||
+             (length && !build->write(build->state, bytes, length))) {
+    build->failed = 1;
+  } else {
+    build->length += length;
+  }
+}
+
 /* What the local and the central header share. */
 static unsigned char *put_common(unsigned char *at, int deflated, uint32_t crc,
                                  size_t packed, size_t length, size_t name) {
@@ -58,13 +74,39 @@ static unsigned char *put_common(unsigned char *at, int deflated, uint32_t crc,
   return put16(at, (uint32_t)name);
 }
 
-void ziran_zip_add(ZiranZipBuild *build, const char *name, const void *bytes,
-                   size_t length, int level) {
-  size_t name_length = strlen(name), packed = length;
-  uint8_t *made = NULL;
-  if (build->failed || !name_length || name_length > 0xffff || length > 0xfffffffeu ||
+/* Writes the local header of an entry and remembers the central one. */
+static void add_entry(ZiranZipBuild *build, const char *name, int deflated,
+                      uint32_t crc, size_t packed, size_t length) {
+  size_t name_length = strlen(name);
+  uint32_t offset = (uint32_t)build->length;
+  unsigned char local[30], *at = put32(local, 0x04034b50u);
+  at = put_common(at, deflated, crc, packed, length, name_length);
+  put16(at, 0);
+  if (!name_length || name_length > 0xffff || length > 0xfffffffeu || build->rest ||
       build->count == 0xffff) {
     build->failed = 1;
+  }
+  emit(build, local, sizeof local);
+  emit(build, name, name_length);
+  unsigned char *central = room_for(build, &build->directory, &build->directory_length,
+                                    &build->directory_room, 46 + name_length);
+  if (!central) {
+    return;
+  }
+  central = put32(central, 0x02014b50u);
+  central = put16(central, 20);
+  central = put_common(central, deflated, crc, packed, length, name_length);
+  memset(central, 0, 12);
+  central = put32(central + 12, offset);
+  memcpy(central, name, name_length);
+  build->count++;
+}
+
+void ziran_zip_add(ZiranZipBuild *build, const char *name, const void *bytes,
+                   size_t length, int level) {
+  size_t packed = length;
+  uint8_t *made = NULL;
+  if (build->failed) {
     return;
   }
   if (level && length) {
@@ -79,59 +121,84 @@ void ziran_zip_add(ZiranZipBuild *build, const char *name, const void *bytes,
       packed = length;
     }
   }
-  int deflated = made != NULL;
-  uint32_t crc = ziran_zip_crc32(0, bytes, length);
-  uint32_t offset = (uint32_t)build->length;
-  unsigned char *local = room_for(build, &build->bytes, &build->length, &build->room,
-                                  30 + name_length + packed);
-  if (local) {
-    local = put32(local, 0x04034b50u);
-    local = put_common(local, deflated, crc, packed, length, name_length);
-    local = put16(local, 0);
-    memcpy(local, name, name_length);
-    if (packed) {
-      memcpy(local + name_length, deflated ? made : bytes, packed);
-    }
-  }
+  add_entry(build, name, made != NULL, ziran_zip_crc32(0, bytes, length), packed,
+            length);
+  emit(build, made ? made : bytes, packed);
   free(made);
-  unsigned char *central =
-      local ? room_for(build, &build->directory, &build->directory_length,
-                       &build->directory_room, 46 + name_length)
-            : NULL;
-  if (!central) {
+}
+
+int ziran_zip_has(const ZiranZipBuild *build, const char *name) {
+  size_t length = strlen(name);
+  const unsigned char *at = build->directory;
+  for (uint32_t entry = 0; entry < build->count; entry++) {
+    size_t size = (size_t)at[28] | (size_t)at[29] << 8;
+    if (size == length && !memcmp(at + 46, name, length)) {
+      return 1;
+    }
+    at += 46 + size;
+  }
+  return 0;
+}
+
+void ziran_zip_begin(ZiranZipBuild *build, const char *name, uint32_t crc,
+                     size_t length) {
+  add_entry(build, name, 0, crc, length, length);
+  build->rest = length;
+  build->announced = crc;
+  build->crc = 0;
+  if (!length && crc) {
+    build->failed = 1;
+  }
+}
+
+void ziran_zip_put(ZiranZipBuild *build, const void *bytes, size_t length) {
+  if (!length) {
     return;
   }
-  central = put32(central, 0x02014b50u);
-  central = put16(central, 20);
-  central = put_common(central, deflated, crc, packed, length, name_length);
-  memset(central, 0, 12);
-  central = put32(central + 12, offset);
-  memcpy(central, name, name_length);
-  build->count++;
+  if (length > build->rest) {
+    build->failed = 1;
+    return;
+  }
+  build->crc = ziran_zip_crc32(build->crc, bytes, length);
+  build->rest -= length;
+  if (!build->rest && build->crc != build->announced) {
+    build->failed = 1;
+  }
+  emit(build, bytes, length);
+}
+
+/* The directory of all entries closes an archive. */
+static int finish(ZiranZipBuild *build) {
+  uint32_t offset = (uint32_t)build->length;
+  size_t size = build->directory_length;
+  if (build->rest) {
+    build->failed = 1;
+  }
+  emit(build, build->directory, size);
+  unsigned char footer[22], *at = put32(footer, 0x06054b50u);
+  at = put32(at, 0);
+  at = put16(at, build->count);
+  at = put16(at, build->count);
+  at = put32(at, (uint32_t)size);
+  at = put32(at, offset);
+  put16(at, 0);
+  emit(build, footer, sizeof footer);
+  return !build->failed;
+}
+
+int ziran_zip_finish(ZiranZipBuild *build) {
+  int complete = finish(build);
+  ziran_zip_abandon(build);
+  return complete;
 }
 
 unsigned char *ziran_zip_build(ZiranZipBuild *build, size_t *length) {
-  uint32_t offset = (uint32_t)build->length;
-  size_t size = build->directory_length;
-  unsigned char *end =
-      room_for(build, &build->bytes, &build->length, &build->room, size + 22);
-  if (!end) {
-    ziran_zip_abandon(build);
-    return NULL;
+  unsigned char *bytes = NULL;
+  if (finish(build)) {
+    bytes = build->bytes;
+    *length = build->length;
+    build->bytes = NULL;
   }
-  if (size) {
-    memcpy(end, build->directory, size);
-  }
-  end = put32(end + size, 0x06054b50u);
-  end = put32(end, 0);
-  end = put16(end, build->count);
-  end = put16(end, build->count);
-  end = put32(end, (uint32_t)size);
-  end = put32(end, offset);
-  put16(end, 0);
-  unsigned char *bytes = build->bytes;
-  *length = build->length;
-  build->bytes = NULL;
   ziran_zip_abandon(build);
   return bytes;
 }

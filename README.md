@@ -1,6 +1,6 @@
 # ZIP
 
-Read ZIP archives, extract files and work with gzip data.
+Read and write ZIP archives, extract files and work with gzip data.
 
 ## Gzip buffers
 
@@ -18,10 +18,23 @@ This entry works on whole buffers. Streams and Zstandard remain unsupported.
 
 ## ZIP archives
 
-`open(root, name)` from `ziran/zip/zip` reads a regular archive previously
+`open(root, name, limits)` from `ziran/zip/zip` reads a regular archive previously
 copied into the caller's private directory. Check `ready()` and `error()`,
 then list `entries()`, `readText(entry, maxBytes)` or
-`extract(entry, root, name)`. Close the archive when finished.
+`extract(entry, root, name)`. Close the archive when finished. The archive stays in its
+file: only the directory and one piece of an entry are in memory.
+
+`create(root, name, limits)` writes an archive piece by piece into a file.
+`write(root, name, entry)` adds a file as it is, for pictures and music.
+`writestr(entry, data)` adds text or bytes and compresses them. `close()` puts the
+complete archive in its place; until then a file of that name stays as it was. Any error
+throws and removes the unfinished archive, as `abort()` does. `close()` does not wait for
+the disk. An archive that must survive a power failure right away needs another copy.
+
+`limits` are `{ maxBytes, maxEntries }`: 64 MiB and 1,024 entries unless given, at most
+2 GiB less one byte and 65,535. `maxBytes` counts for the archive as well as for all its
+files together. Without ZIP64 nothing larger can be written or read. What `create`
+writes, `open` reads with the same limits.
 
 `beginBytes(size)` assembles a ZIP from downloaded byte chunks on every target.
 The buffer owns its portable ZX storage; append chunks of at most 1 MiB, then call
@@ -39,10 +52,10 @@ entry in chunks and atomically replaces the destination after verification.
 Stored and deflate entries are supported. Entry names must be valid UTF-8;
 absolute paths, parent components, symbolic links, special files, duplicate
 names, overlapping ranges, encryption, split archives and ZIP64 are rejected.
-An archive contains at most 1,024 entries and 64 MiB of compressed input and
-total expanded output. An entry's expansion ratio cannot exceed 1,024:1.
-Extraction verifies the complete stream, declared sizes and CRC-32 before
-writing. Text reads also validate UTF-8 and are limited to 1 MiB.
+An entry's expansion ratio cannot exceed 1,024:1. Extraction verifies the complete
+stream, declared sizes and CRC-32 before writing. Text reads also validate UTF-8. They
+allow 64 KiB unless `maxBytes` says more: up to the limit of an archive in a file, and
+1 MiB for one from `beginBytes`.
 
 The destination is one basename in an existing private directory. `extract`
 creates an exclusive regular file with private permissions. `extractChecked`
@@ -51,21 +64,21 @@ output path for both operations. Failed writes remove their partial output.
 `root` must be an absolute directory with an ordinary directory as its final
 component. Source archives must be regular files.
 
-Archive parsing, raw DEFLATE, CRC-32, SHA-256 verification, byte buffering and
-the public archive methods compile from C99 into the package's `.zx` image.
-They run directly in native and browser ZX runners without a native ZIP
-module, zlib or WebAssembly. The TypeScript entry supplies types and forwards
-calls to those C functions.
+Archive parsing, raw DEFLATE, CRC-32 and SHA-256 verification are portable C99. For
+`beginBytes` they compile into the package's `.zx` image and run directly in native and
+browser ZX runners without a native ZIP module, zlib or WebAssembly. The TypeScript entry
+supplies types and forwards calls.
 
-`open`, `extract` and `extractChecked` use the explicit `zip.files` host service
-for filesystem access. Its native, Android, Windows and browser implementations
-handle regular files and durable writers; they contain no archive algorithms.
-`beginBytes`, entry reads and `checkEntry` need no filesystem provider. Published
-packages contain ZX and declarations plus the filesystem host source, without
-the algorithm implementation sources. The module starts no services.
+`open` and `create` use the explicit `zip.files` host service, on native, Android, Windows
+and browser hosts. There the same C99 code reads and writes the file itself, so that the
+bytes of a large archive never pass through the program. `extract` and `extractChecked`
+write durable files. The module starts no services.
 
 ## From C
 
-`archive.h` reads an archive from memory and `build.h` builds one. Both are plain C99.
-`ziran_zip_parse_limited` takes another size limit than 64 MiB. Built archives carry a
-fixed date, so equal input gives equal bytes. `python3 tests/run.py` checks them.
+`archive.h` reads an archive and `build.h` builds one. Both are plain C99.
+`ziran_zip_parse_limited` takes another size limit than 64 MiB, and
+`ziran_zip_parse_source` reads through a callback instead of from memory. A builder with
+`write` set hands the archive on while it is built. Built archives carry a fixed date, so
+equal input gives equal bytes. `python3 tests/run.py` checks them, `tests/archive.ts` the
+files.

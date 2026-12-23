@@ -7,6 +7,9 @@
 #define ZIRAN_ZIP_BYTE_LIMIT (64u * 1024u * 1024u)
 #define ZIRAN_ZIP_ENTRY_LIMIT 1024u
 #define ZIRAN_ZIP_RATIO_LIMIT 1024u
+/* The most a caller can allow: without ZIP64, and a file offset stays in 31 bits. */
+#define ZIRAN_ZIP_MOST_BYTES 0x7fffffffu
+#define ZIRAN_ZIP_MOST_ENTRIES 0xffffu
 
 typedef struct {
   char *name;
@@ -21,6 +24,10 @@ typedef struct {
   int directory;
 } ZiranZipEntry;
 
+/* Reads exactly LENGTH bytes at OFFSET of an archive, or returns 0. */
+typedef int (*ZiranZipRead)(void *state, size_t offset, unsigned char *bytes,
+                            size_t length);
+
 typedef struct {
   /* The caller owns these bytes and keeps them alive until clear(). */
   const unsigned char *bytes;
@@ -29,6 +36,10 @@ typedef struct {
   size_t count;
   uint32_t limit;
   char error[192];
+  /* An archive that is not in memory: BYTES is NULL, and only its directory and one
+     piece of an entry are ever loaded. */
+  ZiranZipRead read;
+  void *state;
 } ZiranZipArchive;
 
 /* Initialize ARCHIVE to zero before the first parse. A failed parse can be
@@ -39,7 +50,13 @@ int ziran_zip_parse(ZiranZipArchive *archive, const unsigned char *bytes,
    well as for all its files together. */
 int ziran_zip_parse_limited(ZiranZipArchive *archive, const unsigned char *bytes,
                             size_t length, uint32_t limit);
+/* The same for an archive of LENGTH bytes that READ gets from a file. STATE stays
+   alive until clear(). At most ENTRIES entries, instead of ZIRAN_ZIP_ENTRY_LIMIT. */
+int ziran_zip_parse_source(ZiranZipArchive *archive, ZiranZipRead read, void *state,
+                           size_t length, uint32_t limit, uint32_t entries);
 void ziran_zip_clear(ZiranZipArchive *archive);
+/* Whether an entry can have this name: relative, UTF-8, without "." or ".." parts. */
+int ziran_zip_valid_name(const unsigned char *name, size_t length);
 
 /* Returns owned bytes only after validating the complete stream and CRC.
    Even an empty file returns an allocation. The caller frees the result. */

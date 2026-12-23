@@ -472,21 +472,36 @@ zx_value zx_zip_begin(zx_value files, zx_value size) {
   return result;
 }
 
-zx_value zx_zip_open(zx_value files, zx_value root, zx_value name) {
+/* Asks the file host for an archive in a file. */
+static zx_value archive_file(const char *op, zx_value files, zx_value root,
+                             zx_value name, zx_value limits) {
+  zx_value request = zxv_object();
+  set(request, "op", zxv_string(op));
+  set(request, "root", root);
+  set(request, "name", name);
+  if (!zxv_equal(limits, zxv_undefined())) {
+    set(request, "maxBytes", get(limits, "maxBytes"));
+    set(request, "maxEntries", get(limits, "maxEntries"));
+  }
+  return zxv_call1(files, request);
+}
+
+zx_value zx_zip_open(zx_value files, zx_value root, zx_value name, zx_value limits) {
   if (!zxv_is_string(root) || !zxv_is_string(name)) {
     fail_text("expected a source directory and basename");
     return zxv_undefined();
   }
-  zx_value request = zxv_object();
-  set(request, "op", zxv_string("open"));
-  set(request, "root", root);
-  set(request, "name", name);
-  zx_value reply = zxv_call1(files, request);
-  zx_value message = get(reply, "error");
-  zx_value bytes = get(reply, "bytes");
-  if (!zxv_is_string(message)) {
-    message = zxv_is_string(bytes) ? zxv_string("")
-                                   : zxv_string("cannot read the complete archive");
+  zx_value archive = archive_file("open", files, root, name, limits);
+  zx_value message = get(archive, "error");
+  return zxv_is_string(message) ? archive_value(files, zxv_undefined(), message)
+                                : archive;
+}
+
+zx_value zx_zip_create(zx_value files, zx_value root, zx_value name, zx_value limits) {
+  zx_value writer = archive_file("archive", files, root, name, limits);
+  zx_value message = get(writer, "error");
+  if (zxv_is_string(message)) {
+    zip_fail(message);
   }
-  return archive_value(files, bytes, message);
+  return writer;
 }

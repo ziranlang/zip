@@ -1,10 +1,9 @@
-/* Genuine filesystem adapter behind the private zip.files binding. The
- * portable client owns archives, deflate and hashing; this provider only
- * reads whole archive sources and publishes verified output files. */
+/* Genuine filesystem adapter behind the private zip.files binding: it opens archive
+ * files, reads from them in place and publishes verified output files. */
 
+#include "files.h"
 #include "../files/writer.h"
 #include "../files/request.h"
-#include "zx/runtime.h"
 
 #ifdef _WIN32
 #include "platform/windows/host.h"
@@ -19,15 +18,9 @@
 #include <string.h>
 
 #define ZIP_FILES_CHUNK 65536u
-#define ZIP_FILES_MIN_SOURCE 22u
-#define ZIP_FILES_BYTE_LIMIT (64u * 1024u * 1024u)
+#define ZIP_FILES_BYTE_LIMIT 0x7fffffff
 #define ZIP_FILES_NAME_LIMIT 256u
 #define ZIP_FILES_ERROR_LIMIT 192u
-
-/* Original source semantics: a regular non-symlink file between 22 bytes and
- * 64 MiB. Every failure to open such a source reports the same error. */
-#define ZIP_FILES_SOURCE_ERROR                                                         \
-  "source must be a regular archive between 22 bytes and 64 MiB"
 
 #ifdef _WIN32
 typedef HANDLE ZipFilesHandle;
@@ -37,27 +30,114 @@ typedef int ZipFilesHandle;
 #define ZIP_FILES_INVALID_HANDLE -1
 #endif
 
-typedef struct {
-  FilesWriter *publisher;         /* replace=true: temporary file plus rename */
-  ZipFilesHandle directory, file; /* replace=false: exclusive created output */
+struct ZipSource {
+  ZipFilesHandle file;
+  size_t length;
+};
+
+struct ZipWriter {
+  FilesWriter *publisher;         /* replace: temporary file plus rename */
+  ZipFilesHandle directory, file; /* otherwise: exclusive created output */
   char name[ZIP_FILES_NAME_LIMIT];
   size_t expected, used;
   int created, exclusive, finished, closed;
-} ZipWriter;
+};
 
-static void writer_finalize(void *data);
-
-static const ZxClass writer_class = {"ZipWriter", writer_finalize, NULL};
-
-static ZxValue error_value(ZxRuntime *r, const char *message) {
+ZxValue zip_error_value(ZxRuntime *r, const char *message) {
   ZxValue keys[] = {zx_utf8(r, "error")};
   ZxValue values[] = {zx_utf8(r, message)};
   return zx_object(r, keys, values, 1);
 }
 
+static void close_handle(ZipFilesHandle handle) {
+#ifdef _WIN32
+  CloseHandle(handle);
+#else
+  close(handle);
+#endif
+}
+
+ZipSource *zip_source_open(const char *root, const char *name, size_t minimum,
+                           size_t limit) {
+  ZipFilesHandle file = ZIP_FILES_INVALID_HANDLE;
+#ifdef _WIN32
+  ZipFilesHandle directory = zx_windows_open_directory(root);
+  if (directory != INVALID_HANDLE_VALUE) {
+    file = zx_windows_open_child(directory, name, 0, GENERIC_READ, OPEN_EXISTING);
+    CloseHandle(directory);
+  }
+#else
+  ZipFilesHandle directory =
+      open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (directory >= 0) {
+    file = openat(directory, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    close(directory);
+  }
+#endif
+  if (file == ZIP_FILES_INVALID_HANDLE) {
+    return NULL;
+  }
+#ifdef _WIN32
+  LARGE_INTEGER information;
+  int regular = GetFileSizeEx(file, &information) != 0;
+  unsigned long long length = regular ? (unsigned long long)information.QuadPart : 0;
+#else
+  struct stat information;
+  int regular = fstat(file, &information) == 0 && S_ISREG(information.st_mode) &&
+                information.st_size >= 0;
+  unsigned long long length = regular ? (unsigned long long)information.st_size : 0;
+#endif
+  ZipSource *source =
+      regular && length >= minimum && length <= limit ? malloc(sizeof *source) : NULL;
+  if (!source) {
+    close_handle(file);
+    return NULL;
+  }
+  source->file = file;
+  source->length = (size_t)length;
+  return source;
+}
+
+size_t zip_source_length(const ZipSource *source) {
+  return source->length;
+}
+
+int zip_source_read(void *state, size_t offset, unsigned char *bytes, size_t length) {
+  ZipSource *source = state;
+  while (length) {
+#ifdef _WIN32
+    OVERLAPPED place = {0};
+    place.Offset = (DWORD)offset;
+    DWORD received;
+    if (!ReadFile(source->file, bytes, (DWORD)length, &received, &place) || !received) {
+      return 0;
+    }
+#else
+    ssize_t received = pread(source->file, bytes, length, (off_t)offset);
+    if (received < 0 && errno == EINTR) {
+      continue;
+    }
+    if (received <= 0) {
+      return 0;
+    }
+#endif
+    bytes += received;
+    offset += (size_t)received;
+    length -= (size_t)received;
+  }
+  return 1;
+}
+
+void zip_source_close(ZipSource *source) {
+  if (source) {
+    close_handle(source->file);
+    free(source);
+  }
+}
+
 /* Removes the provisional output and releases every native handle. Aborting
  * a finished writer keeps the published file; repeated calls do nothing. */
-static void writer_abort(ZipWriter *writer) {
+void zip_writer_abort(ZipWriter *writer) {
   if (!writer || writer->closed || writer->finished) {
     return;
   }
@@ -95,62 +175,72 @@ static void writer_abort(ZipWriter *writer) {
 }
 
 static int writer_fail(ZipWriter *writer) {
-  writer_abort(writer);
+  zip_writer_abort(writer);
   return 0;
 }
 
-static void writer_finalize(void *data) {
-  ZipWriter *writer = data;
-  writer_abort(writer);
+void zip_writer_dispose(ZipWriter *writer) {
+  zip_writer_abort(writer);
   if (writer->publisher) {
     files_writer_dispose(writer->publisher);
   }
   free(writer);
 }
 
-static ZipWriter *writer_new(size_t expected, int exclusive, const char *name) {
-  ZipWriter *writer = calloc(1, sizeof *writer);
-  if (!writer) {
-    return NULL;
-  }
+ZipWriter *zip_writer_open(const char *root, const char *name, size_t size, int replace,
+                           char *error, size_t error_size) {
+  ZipWriter *writer =
+      strlen(name) < ZIP_FILES_NAME_LIMIT ? calloc(1, sizeof *writer) : NULL;
+  const char *message = "out of memory";
+  if (writer) {
+    writer->directory = writer->file = ZIP_FILES_INVALID_HANDLE;
+    writer->expected = size;
+    writer->exclusive = !replace;
+    strcpy(writer->name, name);
+    if (replace) {
+      writer->publisher =
+          files_writer_open(root, name, size ? size : 1, error, error_size);
+      if (writer->publisher) {
+        return writer;
+      }
+      zip_writer_dispose(writer);
+      return NULL;
+    }
+    message = "cannot open the destination directory";
 #ifdef _WIN32
-  writer->directory = writer->file = INVALID_HANDLE_VALUE;
+    writer->directory = zx_windows_open_directory(root);
+    if (writer->directory != INVALID_HANDLE_VALUE) {
+      message = "destination exists or cannot be created";
+      /* DELETE access lets the abort path remove the provisional output. */
+      writer->file = zx_windows_open_child(writer->directory, name, 0,
+                                           GENERIC_WRITE | DELETE, CREATE_NEW);
+    }
 #else
-  writer->directory = writer->file = -1;
+    writer->directory = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (writer->directory >= 0) {
+      message = "destination exists or cannot be created";
+      writer->file = openat(writer->directory, name,
+                            O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    }
 #endif
-  writer->expected = expected;
-  writer->exclusive = exclusive;
-  strcpy(writer->name, name);
-  return writer;
+    if (writer->file != ZIP_FILES_INVALID_HANDLE) {
+      writer->created = 1;
+      return writer;
+    }
+    zip_writer_dispose(writer);
+  }
+  if (error_size) {
+    snprintf(error, error_size, "%s", message);
+  }
+  return NULL;
 }
 
-static ZxValue writer_write(ZxRuntime *r, ZxValue self, const ZxValue *args,
-                            size_t count) {
-  (void)r;
-  (void)self;
-  ZipWriter *writer = zx_check_userdata(args, count, 0, &writer_class, "zip.files");
+int zip_writer_write(ZipWriter *writer, const unsigned char *bytes, size_t length) {
   if (writer->closed || writer->finished) {
-    return zx_boolean(0);
+    return 0;
   }
-  if (count < 2 || args[1].type != ZX_ARRAY) {
-    return zx_boolean(writer_fail(writer));
-  }
-  size_t length = args[1].heap->length;
   if (length > ZIP_FILES_CHUNK || length > writer->expected - writer->used) {
-    return zx_boolean(writer_fail(writer));
-  }
-  /* Validate the whole chunk before writing any of it. */
-  for (size_t index = 0; index < length; index++) {
-    if (!files_integer(args[1].heap->items[index], 0, 255)) {
-      return zx_boolean(writer_fail(writer));
-    }
-  }
-  unsigned char *bytes = malloc(length ? length : 1);
-  if (!bytes) {
-    return zx_boolean(writer_fail(writer));
-  }
-  for (size_t index = 0; index < length; index++) {
-    bytes[index] = (unsigned char)args[1].heap->items[index].number;
+    return writer_fail(writer);
   }
   int written = 1;
 #ifdef _WIN32
@@ -187,203 +277,114 @@ static ZxValue writer_write(ZxRuntime *r, ZxValue self, const ZxValue *args,
     written = files_writer_write(writer->publisher, bytes, length, NULL, 0);
   }
 #endif
-  free(bytes);
   if (!written) {
-    return zx_boolean(writer_fail(writer));
+    return writer_fail(writer);
   }
   writer->used += length;
-  return zx_boolean(1);
+  return 1;
 }
 
-static ZxValue writer_finish(ZxRuntime *r, ZxValue self, const ZxValue *args,
-                             size_t count) {
-  (void)r;
-  (void)self;
-  ZipWriter *writer = zx_check_userdata(args, count, 0, &writer_class, "zip.files");
+int zip_writer_finish(ZipWriter *writer) {
   if (writer->closed || writer->finished) {
-    return zx_boolean(0);
+    return 0;
   }
   /* Only the complete expected data is flushed and published. */
   if (writer->used != writer->expected) {
-    return zx_boolean(writer_fail(writer));
+    return writer_fail(writer);
   }
   if (!writer->exclusive) {
     if (!files_writer_finish(writer->publisher, NULL, 0)) {
-      return zx_boolean(writer_fail(writer));
+      return writer_fail(writer);
     }
     writer->finished = 1;
-    return zx_boolean(1);
+    return 1;
   }
 #ifdef _WIN32
   if (!FlushFileBuffers(writer->file)) {
-    return zx_boolean(writer_fail(writer));
+    return writer_fail(writer);
   }
   CloseHandle(writer->file);
   writer->file = INVALID_HANDLE_VALUE;
   writer->finished = 1;
   CloseHandle(writer->directory);
   writer->directory = INVALID_HANDLE_VALUE;
-  return zx_boolean(1);
+  return 1;
 #else
   if (fsync(writer->file) != 0) {
-    return zx_boolean(writer_fail(writer));
+    return writer_fail(writer);
   }
   if (close(writer->file) != 0) {
     writer->file = -1;
-    return zx_boolean(writer_fail(writer));
+    return writer_fail(writer);
   }
   writer->file = -1;
   if (fsync(writer->directory) != 0) {
-    return zx_boolean(writer_fail(writer));
+    return writer_fail(writer);
   }
   writer->finished = 1;
   close(writer->directory);
   writer->directory = -1;
-  return zx_boolean(1);
+  return 1;
 #endif
 }
 
-static ZxValue writer_abort_value(ZxRuntime *r, ZxValue self, const ZxValue *args,
-                                  size_t count) {
+static void finalize_writer(void *data) {
+  zip_writer_dispose(data);
+}
+
+static const ZxClass writer_class = {"ZipWriter", finalize_writer, NULL};
+
+static ZipWriter *get_writer(const ZxValue *args, size_t count) {
+  return zx_check_userdata(args, count, 0, &writer_class, "zip.files");
+}
+
+static ZxValue write_value(ZxRuntime *r, ZxValue self, const ZxValue *args,
+                           size_t count) {
   (void)r;
   (void)self;
-  writer_abort(zx_check_userdata(args, count, 0, &writer_class, "zip.files"));
+  ZipWriter *writer = get_writer(args, count);
+  if (count < 2 || args[1].type != ZX_ARRAY || args[1].heap->length > ZIP_FILES_CHUNK) {
+    return zx_boolean(writer_fail(writer));
+  }
+  size_t length = args[1].heap->length;
+  unsigned char *bytes = malloc(length ? length : 1);
+  /* Validate the whole chunk before writing any of it. */
+  for (size_t index = 0; bytes && index < length; index++) {
+    ZxValue byte = args[1].heap->items[index];
+    if (!files_integer(byte, 0, 255)) {
+      free(bytes);
+      return zx_boolean(writer_fail(writer));
+    }
+    bytes[index] = (unsigned char)byte.number;
+  }
+  int written = bytes ? zip_writer_write(writer, bytes, length) : writer_fail(writer);
+  free(bytes);
+  return zx_boolean(written);
+}
+
+static ZxValue finish_value(ZxRuntime *r, ZxValue self, const ZxValue *args,
+                            size_t count) {
+  (void)r;
+  (void)self;
+  return zx_boolean(zip_writer_finish(get_writer(args, count)));
+}
+
+static ZxValue abort_value(ZxRuntime *r, ZxValue self, const ZxValue *args,
+                           size_t count) {
+  (void)r;
+  (void)self;
+  zip_writer_abort(get_writer(args, count));
   return zx_void();
 }
 
-static ZxValue writer_value(ZxRuntime *r, ZipWriter *writer) {
-  ZxValue methods = zx_object(r, NULL, NULL, 0);
-  zx_set(r, methods, zx_utf8(r, "write"), zx_native_closure(r, writer_write, NULL, 0));
-  zx_set(r, methods, zx_utf8(r, "finish"),
-         zx_native_closure(r, writer_finish, NULL, 0));
-  zx_set(r, methods, zx_utf8(r, "abort"),
-         zx_native_closure(r, writer_abort_value, NULL, 0));
-  return zx_userdata(r, &writer_class, writer, methods);
-}
-
-/* Converts one validated request string to filesystem UTF-8 bytes. */
-static char *request_text(ZxRuntime *r, ZxValue value, size_t *length) {
-  size_t size = 0;
-  char *bytes = zx_to_utf8_bytes(r, value, &size);
-  if (bytes && strlen(bytes) != size) {
+char *zip_request_text(ZxRuntime *r, ZxValue value) {
+  size_t length = 0;
+  char *bytes = zx_to_utf8_bytes(r, value, &length);
+  if (bytes && strlen(bytes) != length) {
     free(bytes);
     return NULL;
   }
-  *length = size;
   return bytes;
-}
-
-static ZxValue open_request(ZxRuntime *r, ZxValue request) {
-  ZxValue root = files_field(r, request, "root");
-  ZxValue name = files_field(r, request, "name");
-  if (!files_root(root) || !files_basename(name)) {
-    return error_value(r, ZIP_FILES_SOURCE_ERROR);
-  }
-  size_t root_length = 0, name_length = 0;
-  char *root_path = request_text(r, root, &root_length);
-  char *base = request_text(r, name, &name_length);
-  if (!root_path || !base) {
-    free(root_path);
-    free(base);
-    return error_value(r, ZIP_FILES_SOURCE_ERROR);
-  }
-#ifdef _WIN32
-  ZipFilesHandle directory = zx_windows_open_directory(root_path);
-  ZipFilesHandle file = INVALID_HANDLE_VALUE;
-  if (directory != INVALID_HANDLE_VALUE) {
-    file = zx_windows_open_child(directory, base, 0, GENERIC_READ, OPEN_EXISTING);
-    CloseHandle(directory);
-  }
-#else
-  ZipFilesHandle directory =
-      open(root_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-  ZipFilesHandle file = -1;
-  if (directory >= 0) {
-    file = openat(directory, base, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    close(directory);
-  }
-#endif
-  free(root_path);
-  free(base);
-  if (file == ZIP_FILES_INVALID_HANDLE) {
-    return error_value(r, ZIP_FILES_SOURCE_ERROR);
-  }
-#ifdef _WIN32
-  LARGE_INTEGER information;
-  int regular = GetFileSizeEx(file, &information) &&
-                information.QuadPart >= (LONGLONG)ZIP_FILES_MIN_SOURCE &&
-                information.QuadPart <= (LONGLONG)ZIP_FILES_BYTE_LIMIT;
-#else
-  struct stat information;
-  int regular = fstat(file, &information) == 0 && S_ISREG(information.st_mode) &&
-                information.st_size >= (off_t)ZIP_FILES_MIN_SOURCE &&
-                information.st_size <= (off_t)ZIP_FILES_BYTE_LIMIT;
-#endif
-  if (!regular) {
-#ifdef _WIN32
-    CloseHandle(file);
-#else
-    close(file);
-#endif
-    return error_value(r, ZIP_FILES_SOURCE_ERROR);
-  }
-#ifdef _WIN32
-  size_t length = (size_t)information.QuadPart;
-#else
-  size_t length = (size_t)information.st_size;
-#endif
-  unsigned char *bytes = malloc(length);
-  if (!bytes) {
-#ifdef _WIN32
-    CloseHandle(file);
-#else
-    close(file);
-#endif
-    return error_value(r, "out of memory");
-  }
-  size_t offset = 0;
-  while (offset < length) {
-#ifdef _WIN32
-    DWORD received;
-    if (!ReadFile(file, bytes + offset, (DWORD)(length - offset), &received, NULL) ||
-        !received) {
-      break;
-    }
-    offset += received;
-#else
-    ssize_t received = read(file, bytes + offset, length - offset);
-    if (received < 0 && errno == EINTR) {
-      continue;
-    }
-    if (received <= 0) {
-      break;
-    }
-    offset += (size_t)received;
-#endif
-  }
-#ifdef _WIN32
-  CloseHandle(file);
-#else
-  close(file);
-#endif
-  if (offset != length) {
-    free(bytes);
-    return error_value(r, "cannot read the complete archive");
-  }
-  /* Every string unit carries one original byte between 0 and 255. */
-  uint16_t *units = malloc(length * sizeof *units);
-  if (!units) {
-    free(bytes);
-    return error_value(r, "out of memory");
-  }
-  for (size_t index = 0; index < length; index++) {
-    units[index] = (uint16_t)(unsigned char)bytes[index];
-  }
-  ZxValue keys[] = {zx_utf8(r, "bytes")};
-  ZxValue values[] = {zx_string(r, units, length)};
-  free(units);
-  free(bytes);
-  return zx_object(r, keys, values, 1);
 }
 
 static ZxValue create_request(ZxRuntime *r, ZxValue request) {
@@ -392,77 +393,25 @@ static ZxValue create_request(ZxRuntime *r, ZxValue request) {
   ZxValue size = files_field(r, request, "size");
   ZxValue replace = files_field(r, request, "replace");
   if (!files_root(root) || !files_basename(name) ||
-      !files_integer(size, 0, (long)ZIP_FILES_BYTE_LIMIT) ||
-      replace.type != ZX_BOOLEAN) {
-    return error_value(r, "invalid create request");
+      !files_integer(size, 0, ZIP_FILES_BYTE_LIMIT) || replace.type != ZX_BOOLEAN) {
+    return zip_error_value(r, "invalid create request");
   }
-  size_t root_length = 0, name_length = 0;
-  char *root_path = request_text(r, root, &root_length);
-  char *base = request_text(r, name, &name_length);
-  if (!root_path || !base) {
-    free(root_path);
-    free(base);
-    return error_value(r, "invalid create request");
-  }
-  size_t expected = (size_t)size.number;
-  ZipWriter *writer = writer_new(expected, replace.number == 0, base);
-  if (!writer) {
-    free(root_path);
-    free(base);
-    return error_value(r, "out of memory");
-  }
-  char error[ZIP_FILES_ERROR_LIMIT];
-  if (writer->exclusive) {
-#ifdef _WIN32
-    writer->directory = zx_windows_open_directory(root_path);
-    if (writer->directory == INVALID_HANDLE_VALUE) {
-      writer_finalize(writer);
-      free(root_path);
-      free(base);
-      return error_value(r, "cannot open the destination directory");
-    }
-    /* DELETE access lets the abort path remove the provisional output. */
-    writer->file = zx_windows_open_child(writer->directory, base, 0,
-                                         GENERIC_WRITE | DELETE, CREATE_NEW);
-    if (writer->file == INVALID_HANDLE_VALUE) {
-      writer_finalize(writer);
-      free(root_path);
-      free(base);
-      return error_value(r, "destination exists or cannot be created");
-    }
-    writer->created = 1;
-#else
-    writer->directory =
-        open(root_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    if (writer->directory < 0) {
-      writer_finalize(writer);
-      free(root_path);
-      free(base);
-      return error_value(r, "cannot open the destination directory");
-    }
-    writer->file = openat(writer->directory, base,
-                          O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (writer->file < 0) {
-      writer_finalize(writer);
-      free(root_path);
-      free(base);
-      return error_value(r, "destination exists or cannot be created");
-    }
-    writer->created = 1;
-#endif
-  } else {
-    writer->publisher = files_writer_open(root_path, base, expected ? expected : 1,
-                                          error, sizeof error);
-    if (!writer->publisher) {
-      writer_finalize(writer);
-      free(root_path);
-      free(base);
-      return error_value(r, error);
-    }
-  }
+  char *root_path = zip_request_text(r, root), *base = zip_request_text(r, name);
+  char error[ZIP_FILES_ERROR_LIMIT] = "invalid create request";
+  ZipWriter *writer = root_path && base
+                          ? zip_writer_open(root_path, base, (size_t)size.number,
+                                            replace.number != 0, error, sizeof error)
+                          : NULL;
   free(root_path);
   free(base);
-  return writer_value(r, writer);
+  if (!writer) {
+    return zip_error_value(r, error);
+  }
+  ZxValue methods = zx_object(r, NULL, NULL, 0);
+  zx_set(r, methods, zx_utf8(r, "write"), zx_native_closure(r, write_value, NULL, 0));
+  zx_set(r, methods, zx_utf8(r, "finish"), zx_native_closure(r, finish_value, NULL, 0));
+  zx_set(r, methods, zx_utf8(r, "abort"), zx_native_closure(r, abort_value, NULL, 0));
+  return zx_userdata(r, &writer_class, writer, methods);
 }
 
 static ZxValue zip_files(ZxRuntime *r, ZxValue self, const ZxValue *args,
@@ -470,13 +419,11 @@ static ZxValue zip_files(ZxRuntime *r, ZxValue self, const ZxValue *args,
   (void)self;
   ZxValue request = count ? args[0] : zx_void();
   ZxValue op = files_field(r, request, "op");
-  if (files_word(op, "open")) {
-    return open_request(r, request);
-  }
-  if (files_word(op, "create")) {
-    return create_request(r, request);
-  }
-  return error_value(r, "unsupported zip.files request");
+  return files_word(op, "open")      ? zip_archive_open(r, request)
+         : files_word(op, "archive") ? zip_archive_create(r, request)
+         : files_word(op, "create")
+             ? create_request(r, request)
+             : zip_error_value(r, "unsupported zip.files request");
 }
 
 void zx_zip_files_register(ZxRuntime *r, void *platform) {

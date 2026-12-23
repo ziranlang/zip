@@ -28,7 +28,23 @@ static int fits(size_t offset, size_t size, size_t end) {
   return offset <= end && size <= end - offset;
 }
 
-static int valid_name(const unsigned char *name, size_t length) {
+/* The end of an archive with the longest comment, or a local name with extra fields. */
+enum { ZIP_ROOM = 4096 + 65535, ZIP_CHUNK = 16384 };
+
+/* LENGTH bytes at OFFSET: where they are in memory, or read into ROOM. */
+static const unsigned char *view(ZiranZipArchive *archive, size_t offset, size_t length,
+                                 unsigned char *room) {
+  if (!archive->read) {
+    return archive->bytes + offset;
+  }
+  if (!archive->read(archive->state, offset, room, length)) {
+    failure(archive, "cannot read the archive");
+    return NULL;
+  }
+  return room;
+}
+
+int ziran_zip_valid_name(const unsigned char *name, size_t length) {
   if (length == 0 || length > 4096 || name[0] == '/' ||
       !zx_text_utf8_valid(name, length)) {
     return 0;
@@ -72,12 +88,16 @@ static int valid_extra(const unsigned char *bytes, size_t size) {
 }
 
 static int local_entry(ZiranZipArchive *archive, ZiranZipEntry *entry,
-                       size_t central_offset) {
+                       size_t central_offset, unsigned char *room) {
   size_t start = entry->local_offset;
   if (!fits(start, 30, central_offset)) {
     return failure(archive, "local header is outside the file area");
   }
-  const unsigned char *header = archive->bytes + start;
+  unsigned char fields[30], after[16];
+  const unsigned char *header = view(archive, start, sizeof fields, fields);
+  if (!header) {
+    return 0;
+  }
   if (little32(header) != 0x04034b50u || little16(header + 6) != entry->flags ||
       little16(header + 8) != entry->method) {
     return failure(archive, "local and central headers disagree");
@@ -85,10 +105,16 @@ static int local_entry(ZiranZipArchive *archive, ZiranZipEntry *entry,
   size_t name_length = little16(header + 26);
   size_t extra_length = little16(header + 28);
   size_t data = start + 30;
-  if (name_length != strlen(entry->name) ||
-      !fits(data, name_length + extra_length, central_offset) ||
-      memcmp(archive->bytes + data, entry->name, name_length) != 0 ||
-      !valid_extra(archive->bytes + data + name_length, extra_length)) {
+  const unsigned char *name = NULL;
+  if (name_length == strlen(entry->name) &&
+      fits(data, name_length + extra_length, central_offset)) {
+    name = view(archive, data, name_length + extra_length, room);
+    if (!name) {
+      return 0;
+    }
+  }
+  if (!name || memcmp(name, entry->name, name_length) != 0 ||
+      !valid_extra(name + name_length, extra_length)) {
     return failure(archive, "invalid local name or extra fields");
   }
   data += name_length + extra_length;
@@ -106,7 +132,12 @@ static int local_entry(ZiranZipArchive *archive, ZiranZipEntry *entry,
     if (!fits(end, 12, central_offset)) {
       return failure(archive, "missing data descriptor");
     }
-    const unsigned char *descriptor = archive->bytes + end;
+    size_t rest = central_offset - end;
+    const unsigned char *descriptor =
+        view(archive, end, rest < sizeof after ? rest : sizeof after, after);
+    if (!descriptor) {
+      return 0;
+    }
     int plain_descriptor = little32(descriptor) == entry->crc &&
                            little32(descriptor + 4) == entry->compressed_size &&
                            little32(descriptor + 8) == entry->size;
@@ -136,12 +167,14 @@ static int local_entry(ZiranZipArchive *archive, ZiranZipEntry *entry,
 static int stream_entry(ZiranZipArchive *archive, const ZiranZipEntry *entry,
                         ZiranZipChunk chunk, void *state);
 
+/* DIRECTORY has the archive's bytes from CENTRAL_OFFSET to CENTRAL_END. */
 static int central_entry(ZiranZipArchive *archive, size_t index, size_t *offset,
-                         size_t central_end, size_t central_offset, uint64_t *total) {
+                         const unsigned char *directory, size_t central_end,
+                         size_t central_offset, uint64_t *total, unsigned char *room) {
   if (!fits(*offset, 46, central_end)) {
     return failure(archive, "truncated central header");
   }
-  const unsigned char *header = archive->bytes + *offset;
+  const unsigned char *header = directory + (*offset - central_offset);
   if (little32(header) != 0x02014b50u || little16(header + 34) != 0) {
     return failure(archive, "invalid or multi-disk central header");
   }
@@ -165,16 +198,17 @@ static int central_entry(ZiranZipArchive *archive, size_t index, size_t *offset,
   size_t extra_length = little16(header + 30);
   size_t comment_length = little16(header + 32);
   size_t name_offset = *offset + 46;
+  const unsigned char *name = header + 46;
   if (!fits(name_offset, name_length + extra_length + comment_length, central_end) ||
-      !valid_name(archive->bytes + name_offset, name_length) ||
-      !valid_extra(archive->bytes + name_offset + name_length, extra_length)) {
+      !ziran_zip_valid_name(name, name_length) ||
+      !valid_extra(name + name_length, extra_length)) {
     return failure(archive, "invalid entry name or extra fields");
   }
   entry->name = malloc(name_length + 1);
   if (!entry->name) {
     return failure(archive, "out of memory");
   }
-  memcpy(entry->name, archive->bytes + name_offset, name_length);
+  memcpy(entry->name, name, name_length);
   entry->name[name_length] = 0;
   entry->directory = entry->name[name_length - 1] == '/';
   if ((kind == 0040000u && !entry->directory) ||
@@ -190,22 +224,112 @@ static int central_entry(ZiranZipArchive *archive, size_t index, size_t *offset,
       (entry->method == 0 && entry->size != entry->compressed_size)) {
     return failure(archive, "entry exceeds size or compression ratio limits");
   }
-  if (!local_entry(archive, entry, central_offset)) {
+  if (!local_entry(archive, entry, central_offset, room)) {
     return 0;
   }
   if (entry->directory && !stream_entry(archive, entry, NULL, NULL)) {
     return failure(archive, "directory stream is corrupt");
   }
-  for (size_t earlier = 0; earlier < index; earlier++) {
-    const ZiranZipEntry *other = archive->entries + earlier;
-    if (strcmp(entry->name, other->name) == 0 ||
-        (entry->local_offset < other->local_end &&
-         other->local_offset < entry->local_end)) {
-      return failure(archive, "duplicate names or overlapping entries");
-    }
-  }
   *offset = name_offset + name_length + extra_length + comment_length;
   return 1;
+}
+
+static int by_name(const void *left, const void *right) {
+  const ZiranZipEntry *const *a = left, *const *b = right;
+  return strcmp((*a)->name, (*b)->name);
+}
+
+static int by_place(const void *left, const void *right) {
+  const ZiranZipEntry *const *a = left, *const *b = right;
+  return ((*a)->local_offset > (*b)->local_offset) -
+         ((*a)->local_offset < (*b)->local_offset);
+}
+
+static int separate_entries(ZiranZipArchive *archive) {
+  size_t count = archive->count;
+  const ZiranZipEntry **order = malloc((count ? count : 1) * sizeof *order);
+  if (!order) {
+    return failure(archive, "out of memory");
+  }
+  for (size_t index = 0; index < count; index++) {
+    order[index] = archive->entries + index;
+  }
+  int separate = 1;
+  qsort(order, count, sizeof *order, by_name);
+  for (size_t index = 1; index < count; index++) {
+    separate &= strcmp(order[index - 1]->name, order[index]->name) != 0;
+  }
+  qsort(order, count, sizeof *order, by_place);
+  for (size_t index = 1; index < count; index++) {
+    separate &= order[index - 1]->local_end <= order[index]->local_offset;
+  }
+  free(order);
+  return separate || failure(archive, "duplicate names or overlapping entries");
+}
+
+/* ROOM has ZIP_ROOM bytes for an archive that is not in memory. */
+static int parse_archive(ZiranZipArchive *archive, uint32_t entries,
+                         unsigned char *room) {
+  size_t length = archive->length;
+  if (length < 22 || length > archive->limit) {
+    return failure(archive, archive->limit == ZIRAN_ZIP_BYTE_LIMIT
+                                ? "archive is truncated or exceeds 64 MiB"
+                                : "archive is truncated or too large");
+  }
+  size_t minimum = length > 65557 ? length - 65557 : 0;
+  size_t end = length - 22;
+  const unsigned char *tail = view(archive, minimum, length - minimum, room);
+  if (!tail) {
+    return 0;
+  }
+  const unsigned char *footer;
+  for (;;) {
+    footer = tail + (end - minimum);
+    if (little32(footer) == 0x06054b50u && end + 22 + little16(footer + 20) == length) {
+      break;
+    }
+    if (end == minimum) {
+      return failure(archive, "missing end of central directory");
+    }
+    end--;
+  }
+  size_t count = little16(footer + 10);
+  size_t central_size = little32(footer + 12);
+  size_t central_offset = little32(footer + 16);
+  if (little16(footer + 4) != 0 || little16(footer + 6) != 0 ||
+      little16(footer + 8) != count || count > entries ||
+      central_size > ZIRAN_ZIP_BYTE_LIMIT || !fits(central_offset, central_size, end) ||
+      central_offset + central_size != end) {
+    return failure(archive, "invalid, oversized or multi-disk central directory");
+  }
+  archive->entries = calloc(count ? count : 1, sizeof *archive->entries);
+  if (!archive->entries) {
+    return failure(archive, "out of memory");
+  }
+  archive->count = count;
+  unsigned char *loaded = NULL;
+  if (archive->read) {
+    loaded = malloc(central_size ? central_size : 1);
+    if (!loaded) {
+      return failure(archive, "out of memory");
+    }
+  }
+  const unsigned char *directory = view(archive, central_offset, central_size, loaded);
+  size_t offset = central_offset, index = 0;
+  uint64_t total = 0;
+  while (directory && index < count &&
+         central_entry(archive, index, &offset, directory, end, central_offset, &total,
+                       room)) {
+    index++;
+  }
+  free(loaded);
+  if (!directory || index < count) {
+    return 0;
+  }
+  if (offset != end) {
+    return failure(archive, "unclaimed central directory bytes");
+  }
+  return separate_entries(archive);
 }
 
 int ziran_zip_parse(ZiranZipArchive *archive, const unsigned char *bytes,
@@ -219,47 +343,22 @@ int ziran_zip_parse_limited(ZiranZipArchive *archive, const unsigned char *bytes
   archive->bytes = bytes;
   archive->length = length;
   archive->limit = limit;
-  if (!bytes || length < 22 || length > limit) {
-    return failure(archive, limit == ZIRAN_ZIP_BYTE_LIMIT
-                                ? "archive is truncated or exceeds 64 MiB"
-                                : "archive is truncated or too large");
-  }
-  size_t minimum = length > 65557 ? length - 65557 : 0;
-  size_t end = length - 22;
-  for (;;) {
-    if (little32(bytes + end) == 0x06054b50u &&
-        fits(end, (size_t)22 + little16(bytes + end + 20), length) &&
-        end + 22 + little16(bytes + end + 20) == length) {
-      break;
-    }
-    if (end == minimum) {
-      return failure(archive, "missing end of central directory");
-    }
-    end--;
-  }
-  const unsigned char *footer = bytes + end;
-  size_t count = little16(footer + 10);
-  size_t central_size = little32(footer + 12);
-  size_t central_offset = little32(footer + 16);
-  if (little16(footer + 4) != 0 || little16(footer + 6) != 0 ||
-      little16(footer + 8) != count || count > ZIRAN_ZIP_ENTRY_LIMIT ||
-      !fits(central_offset, central_size, end) ||
-      central_offset + central_size != end) {
-    return failure(archive, "invalid, oversized or multi-disk central directory");
-  }
-  archive->entries = calloc(count ? count : 1, sizeof *archive->entries);
-  if (!archive->entries) {
-    return failure(archive, "out of memory");
-  }
-  archive->count = count;
-  size_t offset = central_offset;
-  uint64_t total = 0;
-  for (size_t index = 0; index < count; index++) {
-    if (!central_entry(archive, index, &offset, end, central_offset, &total)) {
-      return 0;
-    }
-  }
-  return offset == end || failure(archive, "unclaimed central directory bytes");
+  return bytes ? parse_archive(archive, ZIRAN_ZIP_ENTRY_LIMIT, NULL)
+               : failure(archive, "archive is truncated or too large");
+}
+
+int ziran_zip_parse_source(ZiranZipArchive *archive, ZiranZipRead read, void *state,
+                           size_t length, uint32_t limit, uint32_t entries) {
+  ziran_zip_clear(archive);
+  archive->read = read;
+  archive->state = state;
+  archive->length = length;
+  archive->limit = limit;
+  unsigned char *room = malloc(ZIP_ROOM);
+  int parsed =
+      room ? parse_archive(archive, entries, room) : failure(archive, "out of memory");
+  free(room);
+  return parsed;
 }
 
 void ziran_zip_clear(ZiranZipArchive *archive) {
@@ -295,34 +394,62 @@ static int stream_chunk(void *state, const unsigned char *bytes, size_t length) 
   return !stream->chunk || stream->chunk(stream->state, bytes, length);
 }
 
-static int stream_entry(ZiranZipArchive *archive, const ZiranZipEntry *entry,
-                        ZiranZipChunk chunk, void *state) {
-  enum { CHUNK = 16384 };
+/* The packed bytes of an entry, one piece after the other. */
+typedef struct {
+  ZiranZipArchive *archive;
+  size_t offset, rest;
+  unsigned char *room;
+} Packed;
 
-  const unsigned char *input = archive->bytes + entry->data_offset;
-  Stream stream = {.chunk = chunk, .state = state};
-  if (entry->method == 0) {
-    for (size_t offset = 0; offset < entry->size;) {
-      size_t length = entry->size - offset;
-      if (length > CHUNK) {
-        length = CHUNK;
-      }
-      if (!stream_chunk(&stream, input + offset, length)) {
-        return 0;
-      }
-      offset += length;
-    }
-  } else {
-    int result = ziran_zip_inflate(input, entry->compressed_size, entry->size,
-                                   stream_chunk, &stream);
-    if (result < 0) {
+static size_t next_packed(void *state, const unsigned char **bytes) {
+  Packed *packed = state;
+  size_t length = packed->rest < ZIP_CHUNK ? packed->rest : ZIP_CHUNK;
+  if (!length ||
+      !(*bytes = view(packed->archive, packed->offset, length, packed->room))) {
+    return 0;
+  }
+  packed->offset += length;
+  packed->rest -= length;
+  return length;
+}
+
+static int unpack(ZiranZipArchive *archive, const ZiranZipEntry *entry, Packed *packed,
+                  Stream *stream) {
+  if (entry->method) {
+    int result =
+        ziran_zip_inflate_from(next_packed, packed, entry->size, stream_chunk, stream);
+    if (result < 0 || archive->error[0]) {
       return 0;
     }
     if (!result) {
       return failure(archive, "entry stream or CRC is corrupt");
     }
+  } else {
+    const unsigned char *bytes = NULL;
+    size_t length;
+    while ((length = next_packed(packed, &bytes)) > 0) {
+      if (!stream_chunk(stream, bytes, length)) {
+        return 0;
+      }
+    }
   }
-  return stream.crc == entry->crc || failure(archive, "entry stream or CRC is corrupt");
+  if (archive->error[0]) {
+    return 0;
+  }
+  return stream->crc == entry->crc ||
+         failure(archive, "entry stream or CRC is corrupt");
+}
+
+static int stream_entry(ZiranZipArchive *archive, const ZiranZipEntry *entry,
+                        ZiranZipChunk chunk, void *state) {
+  Stream stream = {.chunk = chunk, .state = state};
+  Packed packed = {archive, entry->data_offset, entry->compressed_size, NULL};
+  if (archive->read && !(packed.room = malloc(ZIP_CHUNK))) {
+    return failure(archive, "out of memory");
+  }
+  int unpacked = unpack(archive, entry, &packed, &stream);
+  free(packed.room);
+  return unpacked;
 }
 
 int ziran_zip_stream(ZiranZipArchive *archive, size_t index, ZiranZipChunk chunk,

@@ -1,5 +1,5 @@
 import { native } from "ziran";
-import { zx_zip_begin, zx_zip_open } from "./client.c";
+import { zx_zip_begin, zx_zip_create, zx_zip_open } from "./client.c";
 
 function files(request: unknown): unknown {
   const call = native("zip.files") as (request: unknown) => unknown;
@@ -33,11 +33,39 @@ export interface Archive {
   close: () => void;
 }
 
-/** Opens an archive previously copied into the caller's private directory. */
-export const open: (root: string, name: string) => Archive = (
+export interface Limits {
+  /** For the archive as well as for all its files together: 64 MiB, at most 2 GiB less
+      one byte. */
+  maxBytes?: number;
+  /** 1,024, at most 65,535. */
+  maxEntries?: number;
+}
+
+/** Opens an archive previously copied into the caller's private directory. It is read
+    in place, so memory does not limit its size. */
+export const open: (root: string, name: string, limits?: Limits) => Archive = (
   root: unknown,
-  name: unknown
-) => zx_zip_open(files, root, name) as Archive;
+  name: unknown,
+  limits?: unknown
+) => zx_zip_open(files, root, name, limits) as Archive;
+
+/** Writes an archive straight into a file. Any error throws and removes it. */
+export interface Writer {
+  /** Adds the file root/name unchanged as entry. */
+  write: (root: string, name: string, entry: string) => void;
+  /** Adds text or bytes, compressed where that makes them smaller. */
+  writestr: (entry: string, data: string | number[] | Uint8Array) => void;
+  /** Completes the archive, which only then takes its place. */
+  close: () => void;
+  abort: () => void;
+}
+
+/** Starts the archive root/name, replacing a file of that name when it is complete. */
+export const create: (root: string, name: string, limits?: Limits) => Writer = (
+  root: unknown,
+  name: unknown,
+  limits?: unknown
+) => zx_zip_create(files, root, name, limits) as Writer;
 
 export interface ByteBuffer {
   /** Append up to 1 MiB. Invalid bytes or excess input permanently close it. */

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Write archives straight into a file with `create`, and read them in place with `open`:
+  up to 2 GiB and 65,535 entries when the caller allows it.
 - Build ZIP archives in memory from C with `build.h`, and let C readers set the size limit.
 
 - Pin `files a339c98d`.

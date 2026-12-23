@@ -1,5 +1,7 @@
 {
   "register": "zx_zip_files_register",
   "dependencies": ["files"],
-  "sources": ["files.c", "codecs.c", "deflate.c", "archive.c"]
+  "sources": [
+    "files.c", "archive-native.c", "codecs.c", "deflate.c", "archive.c", "build.c"
+  ]
 }

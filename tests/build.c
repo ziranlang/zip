@@ -3,6 +3,7 @@
 
 #include "../archive.h"
 #include "../build.h"
+#include "../deflate.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +23,173 @@ static unsigned char *load(const char *path, size_t *length) {
   }
   fclose(file);
   return bytes;
+}
+
+typedef struct {
+  unsigned char *bytes;
+  size_t length;
+  int broken;
+} Store;
+
+static int write_store(void *state, const unsigned char *bytes, size_t length) {
+  Store *store = state;
+  if (store->broken) {
+    return 0;
+  }
+  store->bytes = realloc(store->bytes, store->length + length + 1);
+  memcpy(store->bytes + store->length, bytes, length);
+  store->length += length;
+  return 1;
+}
+
+static int read_store(void *state, size_t offset, unsigned char *bytes, size_t length) {
+  Store *store = state;
+  if (store->broken || offset > store->length || length > store->length - offset) {
+    return 0;
+  }
+  memcpy(bytes, store->bytes + offset, length);
+  return 1;
+}
+
+static void check(int value, const char *what) {
+  if (!value) {
+    fprintf(stderr, "%s\n", what);
+    exit(1);
+  }
+}
+
+/* An archive read from memory and through a source must be the same, also a broken one.
+ */
+static void compare(const unsigned char *bytes, size_t length) {
+  Store store = {(unsigned char *)bytes, length, 0};
+  ZiranZipArchive memory = {0}, source = {0};
+  int parsed = ziran_zip_parse_limited(&memory, bytes, length, 1u << 28);
+  check(parsed == ziran_zip_parse_source(&source, read_store, &store, length, 1u << 28,
+                                         ZIRAN_ZIP_ENTRY_LIMIT),
+        "one of them opens");
+  check(!strcmp(memory.error, source.error), "errors differ");
+  for (size_t at = 0; parsed && at < memory.count; at++) {
+    unsigned char *left = ziran_zip_read(&memory, at);
+    unsigned char *right = ziran_zip_read(&source, at);
+    check(!left == !right && !strcmp(memory.error, source.error), "reads differ");
+    check(!left || !memcmp(left, right, memory.entries[at].size), "contents differ");
+    free(left);
+    free(right);
+    memory.error[0] = source.error[0] = 0;
+  }
+  store.broken = 1;
+  if (parsed && memory.count && !memory.entries[0].directory) {
+    check(!ziran_zip_stream(&source, 0, NULL, NULL) || !memory.entries[0].size,
+          "a source that fails");
+  }
+  ziran_zip_clear(&memory);
+  ziran_zip_clear(&source);
+}
+
+static void damage(const unsigned char *bytes, size_t length) {
+  unsigned char *copy = malloc(length);
+  unsigned random = 7;
+  for (int round = 0; round < 3000; round++) {
+    memcpy(copy, bytes, length);
+    for (int change = 0; change < 1 + round % 3; change++) {
+      random = random * 1103515245u + 12345u;
+      /* Mostly the directory at the end, where the structure is. */
+      size_t tail = round % 2 && length > 900 ? 900 : length;
+      copy[length - 1 - random / 8 % tail] = (unsigned char)(random >> 23);
+    }
+    compare(copy, round % 5 ? length : length - random / 64 % length);
+  }
+  free(copy);
+}
+
+/* The same archive piece by piece, its files stored and announced beforehand. */
+static void pieces(int count, char **args) {
+  Store store = {0};
+  ZiranZipBuild build = {.write = write_store, .state = &store};
+  ZiranZipArchive archive = {0};
+  for (int at = 0; at < count; at++) {
+    size_t size;
+    unsigned char *bytes = load(args[at], &size);
+    const char *name = strrchr(args[at], '/') + 1;
+    check(!ziran_zip_has(&build, name), "an entry too early");
+    ziran_zip_begin(&build, name, ziran_zip_crc32(0, bytes, size), size);
+    for (size_t part = 0; part < size; part += 777) {
+      ziran_zip_put(&build, bytes + part, size - part < 777 ? size - part : 777);
+    }
+    check(ziran_zip_has(&build, name), "an entry is missing");
+    free(bytes);
+  }
+  check(ziran_zip_finish(&build) && !build.directory, "pieces");
+  check(ziran_zip_parse_source(&archive, read_store, &store, store.length, 1u << 28,
+                               ZIRAN_ZIP_ENTRY_LIMIT) &&
+            archive.count == (size_t)count,
+        archive.error);
+  for (int at = 0; at < count; at++) {
+    size_t size;
+    unsigned char *right = load(args[at], &size);
+    unsigned char *read = ziran_zip_read(&archive, (size_t)at);
+    check(read && archive.entries[at].size == size && !memcmp(read, right, size),
+          "pieces differ");
+    free(read);
+    free(right);
+  }
+  ziran_zip_clear(&archive);
+  free(store.bytes);
+}
+
+static void refusals(void) {
+  static const struct {
+    uint32_t crc;
+    size_t length, given;
+    int broken;
+  } cases[] = {{0, 3, 3, 0},
+               {0x352441c2, 3, 2, 0},
+               {0x352441c2, 2, 3, 0},
+               {5, 0, 0, 0},
+               {0x352441c2, 3, 3, 1}};
+
+  for (size_t at = 0; at < sizeof cases / sizeof *cases; at++) {
+    Store store = {.broken = cases[at].broken};
+    ZiranZipBuild build = {.write = write_store, .state = &store};
+    ziran_zip_begin(&build, "a", cases[at].crc, cases[at].length);
+    ziran_zip_put(&build, "abc", cases[at].given);
+    check(!ziran_zip_finish(&build), "a wrong file is accepted");
+    free(store.bytes);
+  }
+}
+
+/* More entries than an archive has by default. */
+static void many(void) {
+  enum { COUNT = 3000 };
+
+  Store store = {0};
+  ZiranZipBuild build = {.write = write_store, .state = &store};
+  ZiranZipArchive archive = {0};
+  char name[32];
+  for (int at = 0; at < COUNT; at++) {
+    snprintf(name, sizeof name, "folder/%d", at * 7919 % COUNT);
+    ziran_zip_add(&build, name, name, strlen(name), 6);
+  }
+  check(ziran_zip_finish(&build), "many");
+  check(!ziran_zip_parse_source(&archive, read_store, &store, store.length, 1u << 28,
+                                COUNT - 1),
+        "too many entries");
+  check(ziran_zip_parse_source(&archive, read_store, &store, store.length, 1u << 28,
+                               COUNT) &&
+            archive.count == COUNT,
+        archive.error);
+  ziran_zip_clear(&archive);
+  /* Twice the same name, and the same file under two names. */
+  ziran_zip_add(&build, "a", "x", 1, 0);
+  ziran_zip_add(&build, "a", "x", 1, 0);
+  size_t length;
+  unsigned char *made = ziran_zip_build(&build, &length);
+  check(made && !ziran_zip_parse(&archive, made, length), "a name twice");
+  check(!strcmp(archive.error, "duplicate names or overlapping entries"),
+        archive.error);
+  ziran_zip_clear(&archive);
+  free(made);
+  free(store.bytes);
 }
 
 int main(int count, char **args) {
@@ -51,6 +219,13 @@ int main(int count, char **args) {
     free(right);
   }
   ziran_zip_clear(&archive);
+  compare(made, length);
+  if (count > 3) {
+    damage(made, length);
+    pieces(count - 2, args + 2);
+    refusals();
+    many();
+  }
   if (ziran_zip_parse_limited(&archive, made, length, 21)) {
     return 1;
   }
