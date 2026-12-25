@@ -122,22 +122,32 @@ ZIRAN_ZIP_API uint8_t *zc_compress(ZcFormat format, const uint8_t *p, size_t siz
   unsigned shift = level > 5 ? 16 : level > 0 && level < 4 ? 20 : 18;
   int lz4 = format == ZC_LZ4;
   size_t slots = 1u << (32 - shift);
-  /* LZ4 can consume a long run after very few probes. Initialize one bit
-     per slot and never read an unoccupied position in the match table. */
-  uint32_t *table =
-      lz4 ? malloc(slots * sizeof *table + slots / 8) : calloc(slots, sizeof *table);
+  /* Small fast-level blocks fit every position plus one in 16 bits. A zero
+     sentinel avoids a second bitmap lookup on each probe. Keep lazy clearing
+     for larger tables, where a long run may touch very few slots. */
+  int compact = lz4 && slots == 4096 && size <= UINT16_MAX;
+  uint16_t *positions = compact ? calloc(slots, sizeof *positions) : NULL;
+  uint32_t *table = NULL;
+  if (!compact) {
+    table =
+        lz4 ? malloc(slots * sizeof *table + slots / 8) : calloc(slots, sizeof *table);
+  }
   /* A match saves at least one byte, covering the extra literal length
      terminator. Long lengths consume one extension byte per 255 bytes. */
   uint8_t *out = malloc(lz4 ? size + size / 255 + 20 : size * 2 + 64);
-  if (!out || !table) {
+  if (!out || (!positions && !table)) {
+    free(positions);
     free(out);
     free(table);
     return NULL;
   }
   Writer w = {.p = out};
-  uint8_t *used = (uint8_t *)(table + slots);
+  uint8_t *used = NULL;
   if (lz4) {
-    memset(used, 0, slots / 8);
+    if (table) {
+      used = (uint8_t *)(table + slots);
+      memset(used, 0, slots / 8);
+    }
     write32(out, size);
     w.p += 4;
   } else {
@@ -156,16 +166,20 @@ ZIRAN_ZIP_API uint8_t *zc_compress(ZcFormat format, const uint8_t *p, size_t siz
     uint32_t word = read32(p + i);
     unsigned slot = (word * 2654435761u) >> shift;
     size_t prev = i;
-    if (lz4) {
+    if (positions) {
+      prev = positions[slot] - 1u;
+      positions[slot] = i + 1;
+    } else if (lz4) {
       unsigned mask = 1u << (slot & 7);
       if (used[slot >> 3] & mask) {
         prev = table[slot] - 1u;
       }
       used[slot >> 3] |= mask;
+      table[slot] = i + 1;
     } else {
       prev = table[slot] - 1u;
+      table[slot] = i + 1;
     }
-    table[slot] = i + 1;
     if (prev < i && i - prev <= (lz4 ? 65535u : 32768u) && read32(p + prev) == word) {
       size_t count = 4, max = lz4 ? size - i - 5 : size - i;
       if (!lz4 && max > 258) {
@@ -197,6 +211,7 @@ ZIRAN_ZIP_API uint8_t *zc_compress(ZcFormat format, const uint8_t *p, size_t siz
       i++;
     }
   }
+  free(positions);
   free(table);
   if (lz4) {
     sequence(&w, p + start, size - start, 0, 0);
