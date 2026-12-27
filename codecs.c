@@ -113,6 +113,22 @@ static void sequence(Writer *w, const uint8_t *p, size_t literals, unsigned dist
   }
 }
 
+/* A block with a short repeating prefix can be emitted as one match and
+ * the five required trailing literals. Check the entire match before
+ * bypassing the match table, and try at most one long comparison. */
+static size_t run_distance(const uint8_t *p, size_t size) {
+  if (size < 1024) {
+    return 0;
+  }
+  uint32_t first = read32(p);
+  for (size_t distance = 1; distance <= 64; distance++) {
+    if (read32(p + distance) == first) {
+      return memcmp(p + 4, p + distance + 4, size - distance - 9) ? 0 : distance;
+    }
+  }
+  return 0;
+}
+
 /* One hash probe per position at default speed. Longer matches skip the entire run. */
 static uint8_t *compress_block(ZcFormat format, const uint8_t *p, size_t size,
                                int level, int final, size_t *length) {
@@ -121,6 +137,20 @@ static uint8_t *compress_block(ZcFormat format, const uint8_t *p, size_t size,
   }
   unsigned shift = level > 5 ? 16 : level > 0 && level < 4 ? 20 : 18;
   int lz4 = format == ZC_LZ4;
+  size_t distance = lz4 && level != 0 ? run_distance(p, size) : 0;
+  if (distance) {
+    /* Header, two tokens, offset, two length terminators and five literals. */
+    uint8_t *out = malloc(distance + size / 255 + 15);
+    if (!out) {
+      return NULL;
+    }
+    write32(out, size);
+    Writer w = {.p = out + 4};
+    sequence(&w, p, distance, distance, size - distance - 9);
+    sequence(&w, p + size - 5, 5, 0, 0);
+    *length = w.p - out;
+    return out;
+  }
   size_t slots = 1u << (32 - shift);
   /* Small fast-level blocks fit every position plus one in 16 bits. A zero
      sentinel avoids a second bitmap lookup on each probe. Keep lazy clearing
@@ -259,6 +289,20 @@ ZIRAN_ZIP_API uint8_t *zc_deflate_block(const uint8_t *p, size_t size, int level
 static int extend(const uint8_t **p, const uint8_t *end, size_t *length) {
   if (*length != 15) {
     return 1;
+  }
+  /* Extension bytes of a long literal or match are all 255 up to the
+   * terminator. Inspect complete words without assuming alignment. */
+  while (end - *p >= 8) {
+    uint64_t word;
+    memcpy(&word, *p, sizeof word);
+    if (word != UINT64_MAX) {
+      break;
+    }
+    if (*length > SIZE_MAX - 8 * 255) {
+      return 0;
+    }
+    *length += 8 * 255;
+    *p += 8;
   }
   unsigned x;
   do {

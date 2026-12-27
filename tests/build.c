@@ -3,6 +3,8 @@
 
 #include "../archive.h"
 #include "../build.h"
+#include "../codecs.h"
+#include <assert.h>
 #include "../deflate.h"
 
 #include <stdio.h>
@@ -245,7 +247,39 @@ static void test_window(void) {
   }
 }
 
+static void test_lz4_runs(void) {
+  unsigned char bytes[65547];
+  const size_t sizes[] = {1023, 1024, 2048, 2060, 65535, 65536, sizeof bytes};
+  const unsigned periods[] = {1, 3, 14, 15, 16, 63, 64, 65};
+  for (size_t j = 0; j < sizeof periods / sizeof *periods; j++) {
+    for (size_t i = 0; i < sizeof sizes / sizeof *sizes; i++) {
+      size_t n = sizes[i];
+      for (size_t k = 0; k < n; k++) {
+        bytes[k] = k % periods[j];
+      }
+      for (unsigned pass = 0; pass < 3; pass++) {
+        if (pass) {
+          bytes[n - 4 - pass] ^= 128;
+        }
+        size_t length, got;
+        uint8_t *block = zc_compress(ZC_LZ4, bytes, n, -1, &length);
+        assert(block && length < n);
+        uint8_t *decoded = zc_decompress(ZC_LZ4, block, length, n, &got);
+        assert(decoded && got == n && !memcmp(decoded, bytes, n));
+        assert(!zc_decompress(ZC_LZ4, block, length, n - 1, &got));
+        assert(!zc_decompress(ZC_LZ4, block, length - 1, n, &got));
+        free(decoded);
+        free(block);
+      }
+    }
+  }
+  uint8_t truncated[] = {0, 16, 0, 0, 0xf0, 255, 255, 255, 255, 255, 255, 255, 255};
+  size_t got;
+  assert(!zc_decompress(ZC_LZ4, truncated, sizeof truncated, 4096, &got));
+}
+
 int main(int count, char **args) {
+  test_lz4_runs();
   test_window();
   ZiranZipBuild build = {0};
   ZiranZipArchive archive = {0};

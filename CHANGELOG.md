@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- LZ4 skips the match table for repeating blocks and reads long length extensions in groups.
+
 - Decode raw DEFLATE members in a caller-owned window and retain trailing input.
 
 - Read individual gzip members with timestamps and checksum diagnostics, and flush DEFLATE output between writes.
