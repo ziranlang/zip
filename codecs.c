@@ -114,8 +114,8 @@ static void sequence(Writer *w, const uint8_t *p, size_t literals, unsigned dist
 }
 
 /* One hash probe per position at default speed. Longer matches skip the entire run. */
-ZIRAN_ZIP_API uint8_t *zc_compress(ZcFormat format, const uint8_t *p, size_t size,
-                                   int level, size_t *length) {
+static uint8_t *compress_block(ZcFormat format, const uint8_t *p, size_t size,
+                               int level, int final, size_t *length) {
   if (size > (SIZE_MAX - 64) / 2 || size > UINT32_MAX) {
     return NULL;
   }
@@ -159,7 +159,7 @@ ZIRAN_ZIP_API uint8_t *zc_compress(ZcFormat format, const uint8_t *p, size_t siz
       memcpy(out, "\x1f\x8b\x08\0\0\0\0\0\0\xff", 10);
       w.p += 10;
     }
-    send_bits(&w, 3, 3);
+    send_bits(&w, final ? 3 : 2, 3);
   }
   size_t start = 0, i = 0;
   while (size - i >= (lz4 ? 12u : 4u) && level != 0) {
@@ -220,8 +220,15 @@ ZIRAN_ZIP_API uint8_t *zc_compress(ZcFormat format, const uint8_t *p, size_t siz
       fixed_code(&w, p[i++]);
     }
     fixed_code(&w, 256);
+    if (!final) {
+      send_bits(&w, 0, 3);
+    }
     if (w.count) {
       *w.p++ = w.pending;
+    }
+    if (!final) {
+      write32(w.p, 0xffff0000u);
+      w.p += 4;
     }
     if (format == ZC_ZLIB) {
       unsigned sum = adler(p, size);
@@ -237,6 +244,16 @@ ZIRAN_ZIP_API uint8_t *zc_compress(ZcFormat format, const uint8_t *p, size_t siz
   }
   *length = w.p - out;
   return out;
+}
+
+ZIRAN_ZIP_API uint8_t *zc_compress(ZcFormat format, const uint8_t *p, size_t size,
+                                   int level, size_t *length) {
+  return compress_block(format, p, size, level, 1, length);
+}
+
+ZIRAN_ZIP_API uint8_t *zc_deflate_block(const uint8_t *p, size_t size, int level,
+                                        int final, size_t *length) {
+  return compress_block(ZC_DEFLATE, p, size, level, final, length);
 }
 
 static int extend(const uint8_t **p, const uint8_t *end, size_t *length) {
@@ -314,7 +331,8 @@ static int append(void *context, const uint8_t *bytes, size_t size) {
   return 1;
 }
 
-static ZcStatus gzip_members(Output *out, const uint8_t *p, const uint8_t *end) {
+static ZcStatus gzip_members(Output *out, const uint8_t *p, const uint8_t *end,
+                             ZcGzipMember *member) {
   do {
     if ((end - p >= 2 && (p[0] != 31 || p[1] != 139)) ||
         (end - p >= 4 && (p[2] != 8 || (p[3] & 224)))) {
@@ -366,25 +384,45 @@ static ZcStatus gzip_members(Output *out, const uint8_t *p, const uint8_t *end) 
       return ZC_TRUNCATED;
     }
     size_t count = out->size - start;
-    if (read32(p + 4) != (uint32_t)count ||
-        read32(p) != ziran_zip_crc32(0, out->data + start, count)) {
+    uint32_t crc = ziran_zip_crc32(0, out->data + start, count);
+    if (member) {
+      member->mtime = read32(header + 4);
+      member->consumed = (size_t)(p + 8 - header);
+      member->trailer = 1;
+      member->expected_size = read32(p + 4);
+      member->expected_crc = read32(p);
+      member->crc = crc;
+    }
+    if (read32(p + 4) != (uint32_t)count || read32(p) != crc) {
       return ZC_INVALID;
+    }
+    if (member) {
+      return ZC_OK;
     }
     p += 8;
   } while (p < end && *p != 0);
   return ZC_OK;
 }
 
-ZIRAN_ZIP_API uint8_t *zc_gunzip(const uint8_t *p, size_t size, size_t limit,
-                                 size_t *length, ZcStatus *status) {
+ZIRAN_ZIP_API uint8_t *zc_gunzip_member(const uint8_t *p, size_t size, size_t limit,
+                                        size_t *length, ZcGzipMember *member,
+                                        ZcStatus *status) {
+  if (member) {
+    memset(member, 0, sizeof *member);
+  }
   Output out = {.data = malloc(1), .limit = limit};
-  *status = out.data ? gzip_members(&out, p, p + size) : ZC_MEMORY;
+  *status = out.data ? gzip_members(&out, p, p + size, member) : ZC_MEMORY;
   if (*status != ZC_OK) {
     free(out.data);
     return NULL;
   }
   *length = out.size;
   return out.data;
+}
+
+ZIRAN_ZIP_API uint8_t *zc_gunzip(const uint8_t *p, size_t size, size_t limit,
+                                 size_t *length, ZcStatus *status) {
+  return zc_gunzip_member(p, size, limit, length, NULL, status);
 }
 
 ZIRAN_ZIP_API uint8_t *zc_decompress(ZcFormat format, const uint8_t *p, size_t size,

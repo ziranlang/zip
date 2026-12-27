@@ -11,6 +11,23 @@ typedef enum { ZC_DEFLATE, ZC_ZLIB, ZC_GZIP, ZC_LZ4 } ZcFormat;
 
 typedef enum { ZC_OK, ZC_INVALID, ZC_TRUNCATED, ZC_LIMIT, ZC_MEMORY } ZcStatus;
 
+/* Decode one complete gzip member. On success the caller owns the returned
+ * bytes and advances by consumed. Trailer diagnostics remain available on
+ * a checksum or size failure. No unverified payload is returned. */
+typedef struct {
+  size_t consumed;
+  uint32_t mtime, crc, expected_crc, expected_size;
+  int trailer;
+} ZcGzipMember;
+
+ZIRAN_ZIP_API uint8_t *zc_gunzip_member(const uint8_t *, size_t, size_t limit, size_t *,
+                                        ZcGzipMember *, ZcStatus *);
+
+/* A non-final raw block ends with an empty stored block for sync flush.
+ * Concatenate blocks through a final block to form one DEFLATE stream. */
+ZIRAN_ZIP_API uint8_t *zc_deflate_block(const uint8_t *, size_t, int level, int final,
+                                        size_t *);
+
 /* Check every member's trailer and apply one limit to the combined output. */
 ZIRAN_ZIP_API uint8_t *zc_gunzip(const uint8_t *, size_t, size_t limit, size_t *,
                                  ZcStatus *);

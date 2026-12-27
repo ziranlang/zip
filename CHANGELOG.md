@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Read individual gzip members with timestamps and checksum diagnostics, and flush DEFLATE output between writes.
+
 - Compress LZ4 blocks up to 65,535 bytes faster at levels 1–3 with an 8 KiB match table.
 
 - Files extracted to a browser library survive a page reload.
