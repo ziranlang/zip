@@ -37,6 +37,16 @@ ZIRAN_ZIP_API int ziran_zip_inflate(const unsigned char *input, size_t length,
 ZIRAN_ZIP_API int ziran_zip_inflate_from(ZiranZipInput input, void *source,
                                          size_t expected, ZiranZipChunk chunk,
                                          void *state);
+/* Decode one raw member in a caller-owned power-of-two history window.
+ * BYTES and LENGTH supply initial data and receive the unconsumed suffix.
+ * MORE supplies additional pieces. CHUNK must leave the window unchanged.
+ * Returns 1 on success, 0 for invalid data, -1 for a rejected chunk or -2
+ * when input runs out. Even incomplete streams deliver their decoded prefix. */
+ZIRAN_ZIP_API int ziran_zip_inflate_window(const unsigned char **bytes, size_t *length,
+                                           ZiranZipInput more, void *source,
+                                           unsigned char *ring, size_t capacity,
+                                           ZiranZipChunk chunk, void *state,
+                                           const char **error);
 /* A gzip member ends at the final block, followed by its own trailer. */
 ZIRAN_ZIP_API int ziran_zip_inflate_member(const unsigned char *input, size_t length,
                                            size_t expected, ZiranZipChunk chunk,

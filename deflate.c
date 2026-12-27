@@ -12,6 +12,11 @@ typedef struct {
   void *state;
   ZiranZipInput more;
   void *source;
+  /* An optional caller-owned history buffer also serves as the output chunk. */
+  unsigned char *ring;
+  size_t capacity;
+  const char *error;
+  int exhausted;
 } Inflate;
 
 typedef struct {
@@ -20,9 +25,10 @@ typedef struct {
 
 /* Whether there is another byte of input. */
 static int has_input(Inflate *stream) {
-  if (stream->offset == stream->length && stream->more) {
+  if (stream->offset == stream->length && stream->more && !stream->exhausted) {
     stream->offset = 0;
     stream->length = stream->more(stream->source, &stream->input);
+    stream->exhausted = !stream->length;
   }
   return stream->offset != stream->length;
 }
@@ -101,6 +107,17 @@ static int output(Inflate *stream, unsigned char byte) {
   if (stream->produced == stream->expected) {
     return 0;
   }
+  if (stream->ring) {
+    if (stream->used == stream->capacity) {
+      stream->used = 0;
+      if (!stream->chunk(stream->state, stream->ring, stream->capacity)) {
+        return -1;
+      }
+    }
+    stream->ring[stream->used++] = byte;
+    stream->produced++;
+    return 1;
+  }
   stream->window[stream->produced++ & 32767] = byte;
   stream->output[stream->used++] = byte;
   if (stream->used == sizeof stream->output) {
@@ -129,6 +146,7 @@ static int codes(Inflate *stream, const Huffman *literal, const Huffman *distanc
   for (;;) {
     int value = symbol(stream, literal);
     if (value < 0 || value > 285) {
+      stream->error = "invalid literal/length code";
       return 0;
     }
     if (value == 256) {
@@ -149,6 +167,7 @@ static int codes(Inflate *stream, const Huffman *literal, const Huffman *distanc
     unsigned length = lengths[slot] + (unsigned)extra;
     value = symbol(stream, distance);
     if (value < 0 || value >= 30) {
+      stream->error = "invalid distance code";
       return 0;
     }
     extra = bits(stream, distance_bits[value]);
@@ -156,11 +175,15 @@ static int codes(Inflate *stream, const Huffman *literal, const Huffman *distanc
       return 0;
     }
     unsigned back = distances[value] + (unsigned)extra;
-    if (back > stream->produced || length > stream->expected - stream->produced) {
+    if (back > stream->produced || (stream->ring && back > stream->capacity)) {
+      stream->error = "invalid distance too far back";
+      return 0;
+    }
+    if (length > stream->expected - stream->produced) {
       return 0;
     }
     size_t cursor = stream->produced & 32767;
-    if (back <= cursor && length <= sizeof stream->window - cursor &&
+    if (!stream->ring && back <= cursor && length <= sizeof stream->window - cursor &&
         length < sizeof stream->output - stream->used) {
       unsigned char *dest = stream->window + cursor;
       ziran_zip_match(dest, back, length);
@@ -170,7 +193,9 @@ static int codes(Inflate *stream, const Huffman *literal, const Huffman *distanc
       continue;
     }
     while (length--) {
-      unsigned char byte = stream->window[(stream->produced - back) & 32767];
+      size_t from = stream->produced - back;
+      unsigned char byte = stream->ring ? stream->ring[from & (stream->capacity - 1)]
+                                        : stream->window[from & 32767];
       int accepted = output(stream, byte);
       if (accepted != 1) {
         return accepted;
@@ -184,6 +209,7 @@ static int dynamic(Inflate *stream, Huffman *literal, Huffman *distance) {
                                         11, 4,  12, 3, 13, 2, 14, 1, 15};
   int a = bits(stream, 5), b = bits(stream, 5), c = bits(stream, 4);
   if (a < 0 || b < 0 || c < 0 || a > 29 || b > 29) {
+    stream->error = "too many length or distance symbols";
     return 0;
   }
   unsigned literals = (unsigned)a + 257, distances = (unsigned)b + 1;
@@ -195,7 +221,21 @@ static int dynamic(Inflate *stream, Huffman *literal, Huffman *distance) {
     }
     lengths[order[at]] = (unsigned char)value;
   }
-  if (!tree(literal, lengths, 19, 1)) {
+  int valid = tree(literal, lengths, 19, 1);
+  if (!valid && stream->ring && literal->count[0] == 19) {
+    /* With an empty code alphabet, zlib reads a one-bit placeholder per
+     * length before reporting the missing end code. Preserve the distinction
+     * between truncated input and a complete but malformed header. */
+    for (unsigned at = 0; at < literals + distances; at++) {
+      if (bits(stream, 1) < 0) {
+        return 0;
+      }
+    }
+    stream->error = "invalid code -- missing end-of-block";
+    return 0;
+  }
+  if (!valid) {
+    stream->error = "invalid code lengths set";
     return 0;
   }
   unsigned used = 0;
@@ -209,6 +249,7 @@ static int dynamic(Inflate *stream, Huffman *literal, Huffman *distance) {
       continue;
     }
     if (value == 16 && !used) {
+      stream->error = "invalid bit length repeat";
       return 0;
     }
     int extra = bits(stream, value == 16 ? 2 : value == 17 ? 3 : 7);
@@ -218,14 +259,23 @@ static int dynamic(Inflate *stream, Huffman *literal, Huffman *distance) {
     unsigned repeat = (unsigned)extra + (value == 18 ? 11 : 3);
     unsigned char previous = value == 16 ? lengths[used - 1] : 0;
     if (repeat > literals + distances - used) {
+      stream->error = "invalid bit length repeat";
       return 0;
     }
     while (repeat--) {
       lengths[used++] = previous;
     }
   }
-  return lengths[256] && tree(literal, lengths, literals, 0) &&
-         tree(distance, lengths + literals, distances, 0);
+  if (!lengths[256]) {
+    stream->error = "invalid code -- missing end-of-block";
+  } else if (!tree(literal, lengths, literals, 0)) {
+    stream->error = "invalid literal/lengths set";
+  } else if (!tree(distance, lengths + literals, distances, 0)) {
+    stream->error = "invalid distances set";
+  } else {
+    return 1;
+  }
+  return 0;
 }
 
 /* CONSUMED takes the length of a member with bytes after it. */
@@ -236,6 +286,7 @@ static int inflate_stream(Inflate *stream, size_t *consumed) {
     last = bits(stream, 1);
     int kind = bits(stream, 2);
     if (last < 0 || kind < 0 || kind == 3) {
+      stream->error = "invalid block type";
       return 0;
     }
     if (kind == 0) {
@@ -243,6 +294,7 @@ static int inflate_stream(Inflate *stream, size_t *consumed) {
       int size = bits(stream, 16), inverse = bits(stream, 16);
       if (size < 0 || inverse < 0 || ((unsigned)size ^ (unsigned)inverse) != 65535 ||
           (size_t)size > stream->expected - stream->produced) {
+        stream->error = "invalid stored block lengths";
         return 0;
       }
       while (size--) {
@@ -278,10 +330,45 @@ static int inflate_stream(Inflate *stream, size_t *consumed) {
   if (consumed) {
     *consumed = stream->offset;
   }
+  if (stream->ring) {
+    return 1;
+  }
   return !stream->used || !stream->chunk ||
                  stream->chunk(stream->state, stream->output, stream->used)
              ? 1
              : -1;
+}
+
+ZIRAN_ZIP_API int ziran_zip_inflate_window(const unsigned char **bytes, size_t *length,
+                                           ZiranZipInput more, void *source,
+                                           unsigned char *ring, size_t capacity,
+                                           ZiranZipChunk chunk, void *state,
+                                           const char **error) {
+  *error = NULL;
+  if (!more || !chunk || !ring || !capacity || (capacity & (capacity - 1))) {
+    return 0;
+  }
+  Inflate stream = {.input = *bytes,
+                    .length = *bytes ? *length : 0,
+                    .expected = SIZE_MAX,
+                    .chunk = chunk,
+                    .state = state,
+                    .more = more,
+                    .source = source,
+                    .ring = ring,
+                    .capacity = capacity};
+  size_t consumed;
+  int status = inflate_stream(&stream, &consumed);
+  if (stream.used && !chunk(state, ring, stream.used) && status == 1) {
+    status = -1;
+  }
+  *bytes = stream.exhausted ? NULL : stream.input + stream.offset;
+  *length = stream.length - stream.offset;
+  if (stream.exhausted) {
+    return -2;
+  }
+  *error = stream.error;
+  return status;
 }
 
 ZIRAN_ZIP_API int ziran_zip_inflate_member(const unsigned char *input, size_t length,

@@ -192,7 +192,61 @@ static void many(void) {
   free(store.bytes);
 }
 
+typedef struct {
+  unsigned char ring[256];
+  const unsigned char *cursor;
+  size_t left, written;
+  int reject;
+} Pieces;
+
+static size_t read_piece(void *arg, const unsigned char **bytes) {
+  Pieces *p = arg;
+  if (!p->left) {
+    return 0;
+  }
+  *bytes = p->cursor++;
+  p->left--;
+  return 1;
+}
+
+static int write_piece(void *arg, const unsigned char *bytes, size_t length) {
+  Pieces *p = arg;
+  check(bytes == p->ring && length && length <= sizeof p->ring, "caller window");
+  for (size_t at = 0; at < length; at++) {
+    check(bytes[at] == "abcabc abcdefg\n"[p->written++ % 15], "window contents");
+  }
+  return !p->reject;
+}
+
+static void test_window(void) {
+  /* 32 repetitions, including a back reference across the wrap. */
+  const unsigned char raw[] = {75,  76,  74,  78,  76, 74,  86,  0,   226, 148, 212,
+                               180, 116, 174, 196, 81, 238, 240, 226, 2,   0,   91};
+  const unsigned char stored[] = {1, 3, 0, 252, 255, 'a', 'b'};
+  for (int i = 0; i < 4; i++) {
+    const unsigned char *bytes = i == 3 ? stored : raw;
+    size_t size = i == 3 ? sizeof stored : i == 1 ? 2 : sizeof raw;
+    Pieces p = {.cursor = bytes + size,
+                .left = i == 1 ? sizeof raw - size : 0,
+                .reject = i == 2};
+    const char *error;
+    int result = ziran_zip_inflate_window(&bytes, &size, read_piece, &p, p.ring,
+                                          sizeof p.ring, write_piece, &p, &error);
+    check(!error, "unexpected decode error");
+    if (i == 3) {
+      check(result == -2 && !bytes && !size && p.written == 2, "short input");
+    } else if (i == 2) {
+      check(result == -1 && bytes && p.written == 256, "rejected chunk");
+    } else {
+      check(result == 1 && p.written == 480 && bytes == raw + sizeof raw - 1 &&
+                size + p.left == 1,
+            "member boundary");
+    }
+  }
+}
+
 int main(int count, char **args) {
+  test_window();
   ZiranZipBuild build = {0};
   ZiranZipArchive archive = {0};
   size_t length;

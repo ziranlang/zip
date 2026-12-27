@@ -83,3 +83,10 @@ disk and suits many files that can be unpacked again. The module starts no servi
 `write` set hands the archive on while it is built. Built archives carry a fixed date, so
 equal input gives equal bytes. `python3 tests/run.py` checks them, `tests/archive.ts` the
 files.
+
+`ziran_zip_inflate_window` in `deflate.h` streams one raw DEFLATE member into
+a caller-owned window. Supply a power-of-two capacity, up to 32 KiB of which
+can be referenced by subsequent matches. Leave the bytes unchanged between
+callbacks. The decoder returns the unused suffix of the final input piece.
+A failed decode can still deliver a partial prefix, so check the return value
+before publishing output.
