@@ -129,6 +129,28 @@ int main(int count, char **args) {
     fclose(file);
     compare(args[i], bytes, size);
   }
+  /* A stream may be followed by other data. Damaged checksums are refused. */
+  size_t packed = 0, length = 0, used = 0;
+  uint8_t *stream = zc_compress(ZC_ZLIB, bytes, 5000, 6, &packed);
+  uint8_t *joined = calloc(1, packed + 9), *out = NULL;
+  memcpy(joined, stream, packed);
+  memset(joined + packed, 77, 9);
+  out = zc_inflate_zlib(joined, packed + 9, 5000, &length, &used);
+  if (!out || length != 5000 || used != packed || memcmp(out, bytes, length) ||
+      zc_inflate_zlib(joined, packed + 9, 4999, &length, &used) ||
+      zc_inflate_zlib(joined, packed - 1, 5000, &length, &used) ||
+      zc_decompress(ZC_ZLIB, joined, packed + 9, 5000, &length)) {
+    puts("zlib stream with later data differs");
+    failures++;
+  }
+  joined[packed - 1] ^= 1;
+  if (zc_inflate_zlib(joined, packed + 9, 5000, &length, &used)) {
+    puts("damaged zlib checksum accepted");
+    failures++;
+  }
+  free(out);
+  free(joined);
+  free(stream);
   free(bytes);
   if (!failures) {
     puts("deflate: every level equals zlib");

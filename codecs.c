@@ -948,6 +948,29 @@ ZIRAN_ZIP_API uint8_t *zc_gunzip(const uint8_t *p, size_t size, size_t limit,
   return zc_gunzip_member(p, size, limit, length, NULL, status);
 }
 
+ZIRAN_ZIP_API uint8_t *zc_inflate_zlib(const uint8_t *p, size_t size, size_t limit,
+                                       size_t *length, size_t *consumed) {
+  if (size < 6 || (p[0] & 15) != 8 || p[0] > 120 || (p[1] & 32) ||
+      (p[0] * 256 + p[1]) % 31) {
+    return NULL;
+  }
+  Output o = {.data = malloc(1), .limit = limit};
+  size_t used = 0;
+  if (o.data &&
+      ziran_zip_inflate_member(p + 2, size - 2, SIZE_MAX, append, &o, &used) == 1 &&
+      size - 2 - used >= 4) {
+    const uint8_t *sum = p + 2 + used;
+    if (adler(o.data, o.size) ==
+        ((uint32_t)sum[0] << 24 | sum[1] << 16 | sum[2] << 8 | sum[3])) {
+      *length = o.size;
+      *consumed = used + 6;
+      return o.data;
+    }
+  }
+  free(o.data);
+  return NULL;
+}
+
 ZIRAN_ZIP_API uint8_t *zc_decompress(ZcFormat format, const uint8_t *p, size_t size,
                                      size_t limit, size_t *length) {
   if (format == ZC_LZ4) {
@@ -963,14 +986,17 @@ ZIRAN_ZIP_API uint8_t *zc_decompress(ZcFormat format, const uint8_t *p, size_t s
     free(out);
     return NULL;
   }
-  const uint8_t *end = p + size;
   if (format == ZC_ZLIB) {
-    if (size < 6 || (p[0] & 15) != 8 || p[0] > 120 || (p[1] & 32) ||
-        (p[0] * 256 + p[1]) % 31) {
+    size_t used = 0, count = 0;
+    uint8_t *out = zc_inflate_zlib(p, size, limit, &count, &used);
+    if (out && used != size) {
+      free(out);
       return NULL;
     }
-    p += 2;
-    end -= 4;
+    if (out) {
+      *length = count;
+    }
+    return out;
   }
   if (format == ZC_GZIP) {
     ZcStatus status;
@@ -980,12 +1006,7 @@ ZIRAN_ZIP_API uint8_t *zc_decompress(ZcFormat format, const uint8_t *p, size_t s
   if (!o.data) {
     return NULL;
   }
-  int ok = ziran_zip_inflate(p, end - p, SIZE_MAX, append, &o) == 1;
-  if (ok && format == ZC_ZLIB) {
-    ok = adler(o.data, o.size) ==
-         ((unsigned)end[0] << 24 | end[1] << 16 | end[2] << 8 | end[3]);
-  }
-  if (!ok) {
+  if (ziran_zip_inflate(p, size, SIZE_MAX, append, &o) != 1) {
     free(o.data);
     return NULL;
   }

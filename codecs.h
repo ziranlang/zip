@@ -32,6 +32,11 @@ ZIRAN_ZIP_API uint8_t *zc_deflate_block(const uint8_t *, size_t, int level, int 
 ZIRAN_ZIP_API uint8_t *zc_gunzip(const uint8_t *, size_t, size_t limit, size_t *,
                                  ZcStatus *);
 
+/* Decode the zlib stream at the start of the input and check its Adler-32.
+ * The caller owns the bytes, and CONSUMED tells where any later data starts. */
+ZIRAN_ZIP_API uint8_t *zc_inflate_zlib(const uint8_t *, size_t, size_t limit, size_t *,
+                                       size_t *consumed);
+
 /* Return owned bytes or NULL. LZ4 blocks carry a little endian size prefix. */
 ZIRAN_ZIP_API uint8_t *zc_compress(ZcFormat, const uint8_t *, size_t, int level,
                                    size_t *);

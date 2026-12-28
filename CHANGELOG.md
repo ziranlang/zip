@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- C programs can read one zlib stream from a larger file with `zc_inflate_zlib`.
 - Compress DEFLATE, zlib and gzip with lazy matching and dynamic Huffman codes. Levels 0 to 9 write the same stream as zlib.
 
 - LZ4 skips the match table for repeating blocks and reads long length extensions in groups.
