@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Compress DEFLATE, zlib and gzip with lazy matching and dynamic Huffman codes. Levels 0 to 9 write the same stream as zlib.
+
 - LZ4 skips the match table for repeating blocks and reads long length extensions in groups.
 
 - Decode raw DEFLATE members in a caller-owned window and retain trailing input.

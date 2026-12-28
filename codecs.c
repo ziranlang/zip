@@ -62,32 +62,525 @@ static unsigned reverse(unsigned x, unsigned n) {
   return (((x & 255) << 8) | (x >> 8)) >> (16 - n);
 }
 
-static void fixed_code(Writer *w, unsigned v) {
-  unsigned n = v < 144 ? 8 : v < 256 ? 9 : v < 280 ? 7 : 8;
-  unsigned x = v < 144 ? v + 48 : v < 256 ? v + 256 : v < 280 ? v - 256 : v - 88;
-  send_bits(w, reverse(x, n), n);
-}
+/* DEFLATE encoder adapted from zlib 1.3 by Jean-loup Gailly and Mark Adler, altered to
+ * read one flat buffer. Every level makes zlib's matching and block decisions, so
+ * the output equals zlib's byte for byte. See ZLIB-LICENSE. */
+enum {
+  ZC_WINDOW = 32768,
+  ZC_LOOKAHEAD = 262,
+  ZC_DISTANCE = ZC_WINDOW - ZC_LOOKAHEAD,
+  ZC_SYMBOLS = 16383,
+  ZC_CODES = 286,
+  ZC_HEAP = 2 * ZC_CODES + 1
+};
 
-static void match_code(Writer *w, unsigned len, unsigned distance) {
-  static const unsigned base[] = {3,  4,  5,  6,   7,   8,   9,   10,  11, 13,
-                                  15, 17, 19, 23,  27,  31,  35,  43,  51, 59,
-                                  67, 83, 99, 115, 131, 163, 195, 227, 258};
+typedef struct {
+  uint16_t frequency[ZC_HEAP], code[ZC_HEAP], length[ZC_HEAP];
+  int highest;
+} ZcTree;
+
+typedef struct {
+  Writer w;
+  const uint8_t *p;
+  size_t size, at, block, base, filled;
+  uint32_t head[ZC_WINDOW], previous[ZC_WINDOW];
+  uint16_t distances[ZC_SYMBOLS];
+  uint8_t lengths[ZC_SYMBOLS];
+  unsigned count;
+  ZcTree literals, offsets, code_lengths;
+  uint32_t dynamic_bits, fixed_bits;
+  unsigned good, nice, chain;
+  size_t start;
+} ZcDeflate;
+
+static unsigned zc_length_code(unsigned length, unsigned *base, unsigned *extra) {
+  static const uint16_t starts[] = {3,  4,  5,  6,   7,   8,   9,   10,  11, 13,
+                                    15, 17, 19, 23,  27,  31,  35,  43,  51, 59,
+                                    67, 83, 99, 115, 131, 163, 195, 227, 258};
   unsigned code = 0;
-  while (code < 28 && len >= base[code + 1]) {
+  while (code < 28 && length >= starts[code + 1]) {
     code++;
   }
-  fixed_code(w, 257 + code);
-  if (code >= 8 && code < 28) {
-    send_bits(w, len - base[code], code / 4 - 1);
+  *base = starts[code];
+  *extra = code >= 8 && code < 28 ? code / 4 - 1 : 0;
+  return code + 257;
+}
+
+/* DISTANCE starts at zero here. */
+static unsigned zc_distance_code(unsigned distance, unsigned *extra) {
+  *extra = 0;
+  while ((distance >> *extra) >= 4) {
+    ++*extra;
   }
-  unsigned d = distance - 1, extra = 0;
-  while ((d >> extra) >= 4) {
-    extra++;
+  return (distance >> *extra) + *extra * 2;
+}
+
+static unsigned zc_fixed_length(unsigned symbol) {
+  return symbol < 144 ? 8 : symbol < 256 ? 9 : symbol < 280 ? 7 : 8;
+}
+
+static unsigned zc_fixed_code(unsigned v) {
+  unsigned x = v < 144 ? v + 48 : v < 256 ? v + 256 : v < 280 ? v - 256 : v - 88;
+  return reverse(x, zc_fixed_length(v));
+}
+
+static void zc_start_block(ZcDeflate *z) {
+  memset(z->literals.frequency, 0, sizeof z->literals.frequency);
+  memset(z->offsets.frequency, 0, sizeof z->offsets.frequency);
+  memset(z->code_lengths.frequency, 0, sizeof z->code_lengths.frequency);
+  z->literals.frequency[256] = 1;
+  z->dynamic_bits = z->fixed_bits = 0;
+  z->count = 0;
+}
+
+static int zc_smaller(const ZcTree *t, const uint8_t *depth, int a, int b) {
+  return t->frequency[a] < t->frequency[b] ||
+         (t->frequency[a] == t->frequency[b] && depth[a] <= depth[b]);
+}
+
+static void zc_sift(const ZcTree *t, const uint8_t *depth, int *heap, int count,
+                    int k) {
+  int v = heap[k];
+  for (int j = k * 2; j <= count; j *= 2) {
+    if (j < count && zc_smaller(t, depth, heap[j + 1], heap[j])) {
+      j++;
+    }
+    if (zc_smaller(t, depth, v, heap[j])) {
+      break;
+    }
+    heap[k] = heap[j];
+    k = j;
   }
-  send_bits(w, reverse((d >> extra) + extra * 2, 5), 5);
-  if (extra) {
-    send_bits(w, d & ((1u << extra) - 1), extra);
+  heap[k] = v;
+}
+
+/* Kinds are literals and lengths, distances, then code lengths. */
+static unsigned zc_extra_bits(int kind, int symbol) {
+  if (kind == 0) {
+    return symbol < 265 || symbol == 285 ? 0 : (symbol - 257) / 4 - 1;
   }
+  if (kind == 1) {
+    return symbol < 4 ? 0 : symbol / 2 - 1;
+  }
+  return symbol < 16 ? 0 : symbol == 16 ? 2 : symbol == 17 ? 3 : 7;
+}
+
+static void zc_build_tree(ZcDeflate *z, ZcTree *t, int kind) {
+  int elements = kind == 0 ? 286 : kind == 1 ? 30 : 19;
+  unsigned limit = kind == 2 ? 7 : 15;
+  int heap[ZC_HEAP], parent[ZC_HEAP], count = 0, top = ZC_HEAP;
+  uint8_t depth[ZC_HEAP];
+  t->highest = -1;
+  for (int n = 0; n < elements; n++) {
+    t->length[n] = 0;
+    if (t->frequency[n]) {
+      heap[++count] = t->highest = n;
+      depth[n] = 0;
+    }
+  }
+  /* The format needs at least two codes. */
+  while (count < 2) {
+    int n = heap[++count] = t->highest < 2 ? ++t->highest : 0;
+    t->frequency[n] = 1;
+    depth[n] = 0;
+    z->dynamic_bits--;
+    if (kind < 2) {
+      z->fixed_bits -= kind ? 5 : zc_fixed_length(n);
+    }
+  }
+  for (int n = count / 2; n >= 1; n--) {
+    zc_sift(t, depth, heap, count, n);
+  }
+  int node = elements;
+  do {
+    int n = heap[1];
+    heap[1] = heap[count--];
+    zc_sift(t, depth, heap, count, 1);
+    int m = heap[1];
+    heap[--top] = n;
+    heap[--top] = m;
+    t->frequency[node] = t->frequency[n] + t->frequency[m];
+    depth[node] = (depth[n] >= depth[m] ? depth[n] : depth[m]) + 1;
+    parent[n] = parent[m] = node;
+    heap[1] = node++;
+    zc_sift(t, depth, heap, count, 1);
+  } while (count >= 2);
+  heap[--top] = heap[1];
+
+  uint16_t counts[16] = {0};
+  int overflow = 0, h;
+  t->length[heap[top]] = 0;
+  for (h = top + 1; h < ZC_HEAP; h++) {
+    int n = heap[h];
+    unsigned bits = t->length[parent[n]] + 1u;
+    if (bits > limit) {
+      bits = limit;
+      overflow++;
+    }
+    t->length[n] = bits;
+    if (n >= elements) {
+      continue;
+    }
+    counts[bits]++;
+    unsigned extra = zc_extra_bits(kind, n);
+    z->dynamic_bits += (uint32_t)t->frequency[n] * (bits + extra);
+    if (kind < 2) {
+      z->fixed_bits +=
+          (uint32_t)t->frequency[n] * ((kind ? 5 : zc_fixed_length(n)) + extra);
+    }
+  }
+  if (overflow) {
+    do {
+      unsigned bits = limit - 1;
+      while (!counts[bits]) {
+        bits--;
+      }
+      counts[bits]--;
+      counts[bits + 1] += 2;
+      counts[limit]--;
+      overflow -= 2;
+    } while (overflow > 0);
+    for (unsigned bits = limit; bits; bits--) {
+      for (int n = counts[bits]; n;) {
+        int m = heap[--h];
+        if (m >= elements) {
+          continue;
+        }
+        if (t->length[m] != bits) {
+          z->dynamic_bits += (bits - t->length[m]) * (uint32_t)t->frequency[m];
+          t->length[m] = bits;
+        }
+        n--;
+      }
+    }
+  }
+  unsigned next[16], code = 0;
+  next[0] = 0;
+  for (unsigned bits = 1; bits <= 15; bits++) {
+    code = (code + counts[bits - 1]) << 1;
+    next[bits] = code;
+  }
+  for (int n = 0; n <= t->highest; n++) {
+    if (t->length[n]) {
+      t->code[n] = reverse(next[t->length[n]]++, t->length[n]);
+    }
+  }
+}
+
+/* Count the run-length codes of a tree's lengths, or write them. */
+static void zc_tree_lengths(ZcDeflate *z, const ZcTree *t, int write) {
+  ZcTree *codes = &z->code_lengths;
+  int previous = -1, next = t->length[0], count = 0;
+  int most = next ? 7 : 138, least = next ? 4 : 3;
+  for (int n = 0; n <= t->highest; n++) {
+    int length = next;
+    next = n == t->highest ? -1 : t->length[n + 1];
+    if (++count < most && length == next) {
+      continue;
+    }
+    if (count < least) {
+      if (write) {
+        while (count--) {
+          send_bits(&z->w, codes->code[length], codes->length[length]);
+        }
+      } else {
+        codes->frequency[length] += count;
+      }
+    } else {
+      if (length && length != previous) {
+        if (write) {
+          send_bits(&z->w, codes->code[length], codes->length[length]);
+        } else {
+          codes->frequency[length]++;
+        }
+        count--;
+      }
+      int symbol = length ? 16 : count <= 10 ? 17 : 18;
+      if (write) {
+        send_bits(&z->w, codes->code[symbol], codes->length[symbol]);
+        send_bits(&z->w, count - (symbol == 18 ? 11 : 3), zc_extra_bits(2, symbol));
+      } else {
+        codes->frequency[symbol]++;
+      }
+    }
+    count = 0;
+    previous = length;
+    most = !next ? 138 : length == next ? 6 : 7;
+    least = !next || length == next ? 3 : 4;
+  }
+}
+
+static void zc_align(Writer *w) {
+  if (w->count) {
+    *w->p++ = w->pending;
+    w->pending = w->count = 0;
+  }
+}
+
+static void zc_stored(Writer *w, const uint8_t *p, size_t size, int last) {
+  send_bits(w, last, 3);
+  zc_align(w);
+  write32(w->p, (unsigned)size | (~(unsigned)size & 0xffff) << 16);
+  memcpy(w->p + 4, p, size);
+  w->p += size + 4;
+}
+
+static void zc_symbol(ZcDeflate *z, const ZcTree *t, unsigned symbol) {
+  if (t) {
+    send_bits(&z->w, t->code[symbol], t->length[symbol]);
+  } else {
+    send_bits(&z->w, zc_fixed_code(symbol), zc_fixed_length(symbol));
+  }
+}
+
+static void zc_flush_block(ZcDeflate *z, int last) {
+  static const uint8_t order[] = {16, 17, 18, 0, 8,  7, 9,  6, 10, 5,
+                                  11, 4,  12, 3, 13, 2, 14, 1, 15};
+  size_t stored = z->at - z->block;
+  z->literals.highest = z->offsets.highest = 0;
+  zc_build_tree(z, &z->literals, 0);
+  zc_build_tree(z, &z->offsets, 1);
+  zc_tree_lengths(z, &z->literals, 0);
+  zc_tree_lengths(z, &z->offsets, 0);
+  zc_build_tree(z, &z->code_lengths, 2);
+  int codes = 18;
+  while (codes > 3 && !z->code_lengths.length[order[codes]]) {
+    codes--;
+  }
+  z->dynamic_bits += 3 * (codes + 1) + 14;
+  size_t dynamic = (z->dynamic_bits + 10) >> 3, fixed = (z->fixed_bits + 10) >> 3;
+  int use_fixed = fixed <= dynamic;
+  if (z->block >= z->base && stored + 4 <= (use_fixed ? fixed : dynamic)) {
+    zc_stored(&z->w, z->p + z->block, stored, last);
+  } else {
+    ZcTree *literals = use_fixed ? NULL : &z->literals;
+    send_bits(&z->w, (use_fixed ? 2 : 4) + last, 3);
+    if (!use_fixed) {
+      send_bits(&z->w, z->literals.highest - 256, 5);
+      send_bits(&z->w, z->offsets.highest, 5);
+      send_bits(&z->w, codes - 3, 4);
+      for (int i = 0; i <= codes; i++) {
+        send_bits(&z->w, z->code_lengths.length[order[i]], 3);
+      }
+      zc_tree_lengths(z, &z->literals, 1);
+      zc_tree_lengths(z, &z->offsets, 1);
+    }
+    for (unsigned i = 0; i < z->count; i++) {
+      unsigned distance = z->distances[i], base, extra;
+      if (!distance) {
+        zc_symbol(z, literals, z->lengths[i]);
+        continue;
+      }
+      unsigned length = z->lengths[i] + 3u;
+      zc_symbol(z, literals, zc_length_code(length, &base, &extra));
+      send_bits(&z->w, length - base, extra);
+      unsigned code = zc_distance_code(--distance, &extra);
+      if (literals) {
+        zc_symbol(z, &z->offsets, code);
+      } else {
+        send_bits(&z->w, reverse(code, 5), 5);
+      }
+      send_bits(&z->w, distance & ((1u << extra) - 1), extra);
+    }
+    zc_symbol(z, literals, 256);
+  }
+  zc_start_block(z);
+  if (last) {
+    zc_align(&z->w);
+  }
+  z->block = z->at;
+}
+
+/* Record a literal byte, or a match when DISTANCE is set. Report a full block. */
+static int zc_record(ZcDeflate *z, unsigned value, unsigned distance) {
+  unsigned base, extra;
+  z->distances[z->count] = distance;
+  z->lengths[z->count++] = value;
+  if (distance) {
+    z->literals.frequency[zc_length_code(value + 3, &base, &extra)]++;
+    z->offsets.frequency[zc_distance_code(distance - 1, &extra)]++;
+  } else {
+    z->literals.frequency[value]++;
+  }
+  return z->count == ZC_SYMBOLS;
+}
+
+/* Matches may not reach the first byte of zlib's sliding window. Track where that
+ * window would start and end. */
+static void zc_fill(ZcDeflate *z) {
+  while (z->filled - z->at < ZC_LOOKAHEAD) {
+    if (z->at - z->base >= ZC_WINDOW + ZC_DISTANCE) {
+      z->base += ZC_WINDOW;
+    }
+    size_t room = z->base + 2 * ZC_WINDOW - z->filled;
+    if (z->filled == z->size) {
+      break;
+    }
+    z->filled += room < z->size - z->filled ? room : z->size - z->filled;
+  }
+}
+
+/* Add the three bytes at AT and return the previous position with their hash. */
+static size_t zc_insert(ZcDeflate *z) {
+  const uint8_t *p = z->p + z->at;
+  unsigned hash = (p[0] << 10 ^ p[1] << 5 ^ p[2]) & (ZC_WINDOW - 1);
+  size_t found = z->previous[z->at & (ZC_WINDOW - 1)] = z->head[hash];
+  z->head[hash] = z->at;
+  return found;
+}
+
+static int zc_reachable(const ZcDeflate *z, size_t candidate) {
+  return candidate > z->base && z->at - candidate <= ZC_DISTANCE;
+}
+
+static size_t zc_longest_match(ZcDeflate *z, size_t candidate, size_t best) {
+  const uint8_t *scan = z->p + z->at;
+  size_t left = z->filled - z->at, most = left < 258 ? left : 258;
+  size_t limit = z->at - z->base > ZC_DISTANCE ? z->at - ZC_DISTANCE : z->base;
+  size_t nice = z->nice < left ? z->nice : left;
+  unsigned chain = best >= z->good ? z->chain >> 2 : z->chain;
+  if (best >= left) {
+    return left;
+  }
+  do {
+    const uint8_t *match = z->p + candidate;
+    if (match[best] == scan[best] && match[best - 1] == scan[best - 1] &&
+        match[0] == scan[0] && match[1] == scan[1]) {
+      size_t length = 2;
+      while (length + 8 <= most && !memcmp(match + length, scan + length, 8)) {
+        length += 8;
+      }
+      while (length < most && match[length] == scan[length]) {
+        length++;
+      }
+      if (length > best) {
+        z->start = candidate;
+        best = length;
+        if (length >= nice) {
+          break;
+        }
+      }
+    }
+    candidate = z->previous[candidate & (ZC_WINDOW - 1)];
+  } while (candidate > limit && --chain);
+  return best;
+}
+
+static void zc_deflate_fast(ZcDeflate *z, size_t longest) {
+  for (;;) {
+    zc_fill(z);
+    if (z->at == z->filled) {
+      return;
+    }
+    size_t found = z->filled - z->at >= 3 ? zc_insert(z) : 0, length = 0;
+    if (found && zc_reachable(z, found)) {
+      length = zc_longest_match(z, found, 2);
+    }
+    int full;
+    if (length >= 3) {
+      full = zc_record(z, length - 3, z->at - z->start);
+      size_t end = z->at + length;
+      if (length <= longest && z->filled - end >= 3) {
+        while (++z->at < end) {
+          zc_insert(z);
+        }
+      }
+      z->at = end;
+    } else {
+      full = zc_record(z, z->p[z->at++], 0);
+    }
+    if (full) {
+      zc_flush_block(z, 0);
+    }
+  }
+}
+
+/* Emit a match only if the next position has no longer one. */
+static void zc_deflate_lazy(ZcDeflate *z, size_t lazy) {
+  size_t length = 2;
+  int waiting = 0;
+  for (;;) {
+    zc_fill(z);
+    if (z->at == z->filled) {
+      break;
+    }
+    size_t found = z->filled - z->at >= 3 ? zc_insert(z) : 0;
+    size_t before = length, start = z->start;
+    length = 2;
+    if (found && before < lazy && zc_reachable(z, found)) {
+      length = zc_longest_match(z, found, before);
+      if (length == 3 && z->at - z->start > 4096) {
+        length = 2;
+      }
+    }
+    if (before >= 3 && length <= before) {
+      size_t last = z->filled - 3, end = z->at + before - 1;
+      int full = zc_record(z, before - 3, z->at - 1 - start);
+      while (++z->at < end) {
+        if (z->at <= last) {
+          zc_insert(z);
+        }
+      }
+      waiting = 0;
+      length = 2;
+      if (full) {
+        zc_flush_block(z, 0);
+      }
+    } else {
+      if (waiting && zc_record(z, z->p[z->at - 1], 0)) {
+        zc_flush_block(z, 0);
+      }
+      waiting = 1;
+      z->at++;
+    }
+  }
+  if (waiting) {
+    zc_record(z, z->p[z->at - 1], 0);
+  }
+}
+
+/* Write a raw stream. A non-final one ends in an empty stored block. */
+static int zc_encode(Writer *w, const uint8_t *p, size_t size, int level, int final) {
+  static const uint16_t levels[][4] = {
+      {4, 4, 8, 4},      {4, 5, 16, 8},        {4, 6, 32, 32},
+      {4, 4, 16, 16},    {8, 16, 32, 32},      {8, 16, 128, 128},
+      {8, 32, 128, 256}, {32, 128, 258, 1024}, {32, 258, 258, 4096}};
+  if (level < 0 || level > 9) {
+    level = 6;
+  }
+  if (!level) {
+    do {
+      size_t n = size < 65535 ? size : 65535;
+      size -= n;
+      if (n || final) {
+        zc_stored(w, p, n, final && !size);
+      }
+      p += n;
+    } while (size);
+  } else {
+    ZcDeflate *z = calloc(1, sizeof *z);
+    if (!z) {
+      return 0;
+    }
+    const uint16_t *config = levels[level - 1];
+    z->w = *w;
+    z->p = p;
+    z->size = size;
+    z->good = config[0];
+    z->nice = config[2];
+    z->chain = config[3];
+    zc_start_block(z);
+    (level < 4 ? zc_deflate_fast : zc_deflate_lazy)(z, config[1]);
+    if (final || z->count) {
+      zc_flush_block(z, final);
+    }
+    *w = z->w;
+    free(z);
+  }
+  if (!final) {
+    zc_stored(w, p, 0, 0);
+  }
+  return 1;
 }
 
 static void extension(Writer *w, size_t len) {
@@ -129,15 +622,10 @@ static size_t run_distance(const uint8_t *p, size_t size) {
   return 0;
 }
 
-/* One hash probe per position at default speed. Longer matches skip the entire run. */
-static uint8_t *compress_block(ZcFormat format, const uint8_t *p, size_t size,
-                               int level, int final, size_t *length) {
-  if (size > (SIZE_MAX - 64) / 2 || size > UINT32_MAX) {
-    return NULL;
-  }
+/* One hash probe per position. Longer matches skip the entire run. */
+static uint8_t *zc_lz4(const uint8_t *p, size_t size, int level, size_t *length) {
   unsigned shift = level > 5 ? 16 : level > 0 && level < 4 ? 20 : 18;
-  int lz4 = format == ZC_LZ4;
-  size_t distance = lz4 && level != 0 ? run_distance(p, size) : 0;
+  size_t distance = level != 0 ? run_distance(p, size) : 0;
   if (distance) {
     /* Header, two tokens, offset, two length terminators and five literals. */
     uint8_t *out = malloc(distance + size / 255 + 15);
@@ -155,66 +643,43 @@ static uint8_t *compress_block(ZcFormat format, const uint8_t *p, size_t size,
   /* Small fast-level blocks fit every position plus one in 16 bits. A zero
      sentinel avoids a second bitmap lookup on each probe. Keep lazy clearing
      for larger tables, where a long run may touch very few slots. */
-  int compact = lz4 && slots == 4096 && size <= UINT16_MAX;
+  int compact = slots == 4096 && size <= UINT16_MAX;
   uint16_t *positions = compact ? calloc(slots, sizeof *positions) : NULL;
-  uint32_t *table = NULL;
-  if (!compact) {
-    table =
-        lz4 ? malloc(slots * sizeof *table + slots / 8) : calloc(slots, sizeof *table);
-  }
+  uint32_t *table = compact ? NULL : malloc(slots * sizeof *table + slots / 8);
   /* A match saves at least one byte, covering the extra literal length
      terminator. Long lengths consume one extension byte per 255 bytes. */
-  uint8_t *out = malloc(lz4 ? size + size / 255 + 20 : size * 2 + 64);
+  uint8_t *out = malloc(size + size / 255 + 20);
   if (!out || (!positions && !table)) {
     free(positions);
     free(out);
     free(table);
     return NULL;
   }
-  Writer w = {.p = out};
+  Writer w = {.p = out + 4};
   uint8_t *used = NULL;
-  if (lz4) {
-    if (table) {
-      used = (uint8_t *)(table + slots);
-      memset(used, 0, slots / 8);
-    }
-    write32(out, size);
-    w.p += 4;
-  } else {
-    if (format == ZC_ZLIB) {
-      *w.p++ = 0x78;
-      *w.p++ = 0x01;
-    }
-    if (format == ZC_GZIP) {
-      memcpy(out, "\x1f\x8b\x08\0\0\0\0\0\0\xff", 10);
-      w.p += 10;
-    }
-    send_bits(&w, final ? 3 : 2, 3);
+  if (table) {
+    used = (uint8_t *)(table + slots);
+    memset(used, 0, slots / 8);
   }
+  write32(out, size);
   size_t start = 0, i = 0;
-  while (size - i >= (lz4 ? 12u : 4u) && level != 0) {
+  while (size - i >= 12 && level != 0) {
     uint32_t word = read32(p + i);
     unsigned slot = (word * 2654435761u) >> shift;
     size_t prev = i;
     if (positions) {
       prev = positions[slot] - 1u;
       positions[slot] = i + 1;
-    } else if (lz4) {
+    } else {
       unsigned mask = 1u << (slot & 7);
       if (used[slot >> 3] & mask) {
         prev = table[slot] - 1u;
       }
       used[slot >> 3] |= mask;
       table[slot] = i + 1;
-    } else {
-      prev = table[slot] - 1u;
-      table[slot] = i + 1;
     }
-    if (prev < i && i - prev <= (lz4 ? 65535u : 32768u) && read32(p + prev) == word) {
-      size_t count = 4, max = lz4 ? size - i - 5 : size - i;
-      if (!lz4 && max > 258) {
-        max = 258;
-      }
+    if (prev < i && i - prev <= 65535u && read32(p + prev) == word) {
+      size_t count = 4, max = size - i - 5;
       while (max - count >= 4096 && !memcmp(p + prev + count, p + i + count, 4096)) {
         count += 4096;
       }
@@ -227,50 +692,64 @@ static uint8_t *compress_block(ZcFormat format, const uint8_t *p, size_t size,
       while (count < max && p[prev + count] == p[i + count]) {
         count++;
       }
-      if (lz4) {
-        sequence(&w, p + start, i - start, i - prev, count - 4);
-      } else {
-        match_code(&w, count, i - prev);
-      }
+      sequence(&w, p + start, i - start, i - prev, count - 4);
       i += count;
       start = i;
     } else {
-      if (!lz4) {
-        fixed_code(&w, p[i]);
-      }
       i++;
     }
   }
   free(positions);
   free(table);
-  if (lz4) {
-    sequence(&w, p + start, size - start, 0, 0);
-  } else {
-    while (i < size) {
-      fixed_code(&w, p[i++]);
+  sequence(&w, p + start, size - start, 0, 0);
+  *length = w.p - out;
+  return out;
+}
+
+static uint8_t *compress_block(ZcFormat format, const uint8_t *p, size_t size,
+                               int level, int final, size_t *length) {
+  if (size > (SIZE_MAX - 64) / 2 || size > UINT32_MAX) {
+    return NULL;
+  }
+  if (format == ZC_LZ4) {
+    return zc_lz4(p, size, level, length);
+  }
+  /* No block outgrows its stored form of five extra bytes, and a full block
+     covers at least 16,383 bytes. */
+  uint8_t *out = malloc(size + size / 1024 + 64);
+  if (!out) {
+    return NULL;
+  }
+  Writer w = {.p = out};
+  if (format == ZC_ZLIB) {
+    unsigned effort = level < 0 || level > 9 ? 2
+                      : level < 2            ? 0
+                      : level < 6            ? 1
+                      : level == 6           ? 2
+                                             : 3;
+    unsigned header = 0x7800 | effort << 6;
+    header += 31 - header % 31;
+    *w.p++ = header >> 8;
+    *w.p++ = header;
+  }
+  if (format == ZC_GZIP) {
+    memcpy(out, "\x1f\x8b\x08\0\0\0\0\0\0\xff", 10);
+    w.p += 10;
+  }
+  if (!zc_encode(&w, p, size, level, final)) {
+    free(out);
+    return NULL;
+  }
+  if (format == ZC_ZLIB) {
+    unsigned sum = adler(p, size);
+    for (unsigned j = 0; j < 4; j++) {
+      *w.p++ = sum >> (24 - 8 * j);
     }
-    fixed_code(&w, 256);
-    if (!final) {
-      send_bits(&w, 0, 3);
-    }
-    if (w.count) {
-      *w.p++ = w.pending;
-    }
-    if (!final) {
-      write32(w.p, 0xffff0000u);
-      w.p += 4;
-    }
-    if (format == ZC_ZLIB) {
-      unsigned sum = adler(p, size);
-      for (unsigned j = 0; j < 4; j++) {
-        *w.p++ = sum >> (24 - 8 * j);
-      }
-    }
-    if (format == ZC_GZIP) {
-      write32(w.p, ziran_zip_crc32(0, p, size));
-      write32(w.p + 4, size);
-      w.p += 8;
-    }
+  }
+  if (format == ZC_GZIP) {
+    write32(w.p, ziran_zip_crc32(0, p, size));
+    write32(w.p + 4, size);
+    w.p += 8;
   }
   *length = w.p - out;
   return out;

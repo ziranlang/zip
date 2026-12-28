@@ -1,4 +1,6 @@
-"""Builds archives in memory with the sanitizers on and opens them with Python."""
+"""Compares DEFLATE with zlib, then builds archives in memory and opens them with Python.
+
+Both programs run with the sanitizers on."""
 
 import pathlib
 import random
@@ -27,6 +29,11 @@ def main() -> int:
         subprocess.run(
             ["cc", "-g", "-O1", "-std=c99", "-Wall", "-Wextra", "-fsanitize=address,undefined",
              "-o", program, *sources], check=True)
+        subprocess.run(
+            ["cc", "-g", "-O1", "-std=c99", "-Wall", "-Wextra", "-fsanitize=address,undefined",
+             "-o", root / "deflate", HERE / "deflate.c", MODULE / "codecs.c", MODULE / "deflate.c",
+             "-lz"], check=True)
+        subprocess.run([root / "deflate", MODULE / "codecs.c", MODULE / "README.md"], check=True)
         (root / "in").mkdir()
         for name, data in files.items():
             (root / "in" / name).write_bytes(data)

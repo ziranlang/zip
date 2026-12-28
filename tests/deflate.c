@@ -1,0 +1,137 @@
+/* Compare one stream with the host's zlib at every level. */
+#include "../codecs.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <zlib.h>
+
+static int failures;
+
+static void compare(const char *name, const uint8_t *bytes, size_t size) {
+  uLong bound = compressBound(size) + 64;
+  uint8_t *expected = malloc(bound);
+  for (int level = -1; level <= 9; level++) {
+    uLongf want = bound;
+    size_t made = 0, got = 0;
+    if (compress2(expected, &want, bytes, size, level) != Z_OK) {
+      abort();
+    }
+    uint8_t *out = zc_compress(ZC_ZLIB, bytes, size, level, &made);
+    if (!out || made != want || memcmp(out, expected, made)) {
+      size_t at = 0;
+      while (out && at < made && at < want && out[at] == expected[at]) {
+        at++;
+      }
+      printf("%s, %zu bytes, level %d: %zu bytes, zlib %lu, first difference at %zu\n",
+             name, size, level, made, (unsigned long)want, at);
+      failures++;
+    }
+    uint8_t *back = out ? zc_decompress(ZC_ZLIB, out, made, size, &got) : NULL;
+    if (!back || got != size || memcmp(back, bytes, size)) {
+      printf("%s, level %d: does not decode\n", name, level);
+      failures++;
+    }
+    free(back);
+    free(out);
+    /* Two blocks joined at a flush form one raw stream. */
+    size_t half = size / 2, a = 0, b = 0;
+    uint8_t *first = zc_deflate_block(bytes, half, level, 0, &a);
+    uint8_t *rest = zc_deflate_block(bytes + half, size - half, level, 1, &b);
+    uint8_t *both = malloc(a + b);
+    memcpy(both, first, a);
+    memcpy(both + a, rest, b);
+    back = zc_decompress(ZC_DEFLATE, both, a + b, size, &got);
+    if (!back || got != size || memcmp(back, bytes, size)) {
+      printf("%s, level %d: joined blocks do not decode\n", name, level);
+      failures++;
+    }
+    free(first);
+    free(rest);
+    free(both);
+    free(back);
+  }
+  free(expected);
+}
+
+static uint32_t next(uint32_t *seed) {
+  *seed ^= *seed << 13;
+  *seed ^= *seed >> 17;
+  *seed ^= *seed << 5;
+  return *seed;
+}
+
+int main(int count, char **args) {
+
+  enum { MOST = 400000 };
+
+  uint8_t *bytes = malloc(MOST);
+  const size_t sizes[] = {0,     1,     2,     3,      4,     5,     257,
+                          258,   259,   262,   16382,  16383, 16384, 32505,
+                          32506, 32507, 32768, 65273,  65274, 65275, 65535,
+                          65536, 65537, 98304, 131070, MOST};
+  const char *names[] = {"zeros",       "noise",  "letters",      "phrases",
+                         "far repeats", "skewed", "short repeats"};
+  for (int kind = 0; kind < 7; kind++) {
+    uint32_t seed = 7919 + kind;
+    for (size_t i = 0; i < MOST;) {
+      uint32_t r = next(&seed);
+      if (kind == 0) {
+        bytes[i++] = 0;
+      } else if (kind == 1) {
+        bytes[i++] = r >> 7;
+      } else if (kind == 2) {
+        bytes[i++] = 'a' + (r >> 9) % 5;
+      } else if (kind == 5) {
+        /* Rare symbols make codes longer than 15 bits. */
+        unsigned zeros = 0;
+        while (zeros < 24 && !(r >> zeros & 1)) {
+          zeros++;
+        }
+        bytes[i++] = zeros;
+      } else if (kind == 6) {
+        /* Three-byte matches around the distance where lazy matching drops them. */
+        if (i > 4200 && !(r & 3)) {
+          size_t back = 4090 + (r >> 8) % 12;
+          for (int j = 0; j < 3 && i < MOST; j++, i++) {
+            bytes[i] = bytes[i - back];
+          }
+        } else {
+          bytes[i++] = r >> 5;
+        }
+      } else {
+        size_t reach = kind == 3 ? 3000 : 32768,
+               length = 3 + (r >> 8) % (r & 1 ? 12 : 300);
+        if (i > reach && r & 6) {
+          size_t back = kind == 3 ? 1 + next(&seed) % reach : 32000 + next(&seed) % 769;
+          while (length-- && i < MOST) {
+            bytes[i] = bytes[i - back];
+            i++;
+          }
+        } else {
+          bytes[i++] = r >> 5;
+        }
+      }
+    }
+    for (size_t i = 0; i < sizeof sizes / sizeof *sizes; i++) {
+      compare(names[kind], bytes, sizes[i]);
+    }
+    /* Small inputs reach ties between stored, fixed and dynamic blocks. */
+    for (size_t size = 6; size < 400; size += 3) {
+      compare(names[kind], bytes + size * 9, size);
+    }
+  }
+  for (int i = 1; i < count; i++) {
+    FILE *file = fopen(args[i], "rb");
+    if (!file) {
+      return 1;
+    }
+    size_t size = fread(bytes, 1, MOST, file);
+    fclose(file);
+    compare(args[i], bytes, size);
+  }
+  free(bytes);
+  if (!failures) {
+    puts("deflate: every level equals zlib");
+  }
+  return failures != 0;
+}
