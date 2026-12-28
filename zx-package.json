@@ -5,7 +5,7 @@
   "description": "Read and write ZIP archives and compress and decompress gzip data.",
   "dependencies": {
     "ziran/bytes": "625fdf807a9769bb39e95514efc228456058676c",
-    "ziran/files": "551ade695457f7f5ef11d43aa6d2a3af95e177e1",
+    "ziran/files": "f550dd848f54c2b845e7740f3fb1f8d04cd1de6c",
     "ziran/text": "bd30b7e4919ee131d0aa89a0409e5dfde138c41c"
   },
   "entries": {
