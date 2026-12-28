@@ -32,6 +32,14 @@ ZIRAN_ZIP_API uint8_t *zc_deflate_block(const uint8_t *, size_t, int level, int 
 ZIRAN_ZIP_API uint8_t *zc_gunzip(const uint8_t *, size_t, size_t limit, size_t *,
                                  ZcStatus *);
 
+/* Decode a zlib stream in pieces, for output too large to hold. Returns 1 after a checked
+ * stream, 0 for malformed input and -1 when CHUNK rejects a piece. The check
+ * comes last, so discard the pieces unless the result is 1. */
+ZIRAN_ZIP_API int zc_inflate_zlib_to(const uint8_t *, size_t,
+                                     int (*chunk)(void *state, const unsigned char *,
+                                                  size_t),
+                                     void *state, size_t *consumed);
+
 /* Decode the zlib stream at the start of the input and check its Adler-32.
  * The caller owns the bytes, and CONSUMED tells where any later data starts. */
 ZIRAN_ZIP_API uint8_t *zc_inflate_zlib(const uint8_t *, size_t, size_t limit, size_t *,

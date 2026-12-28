@@ -129,21 +129,152 @@ static int output(Inflate *stream, unsigned char byte) {
   return 1;
 }
 
+static const unsigned short zc_lengths[] = {3,  4,  5,  6,   7,   8,   9,   10,  11, 13,
+                                            15, 17, 19, 23,  27,  31,  35,  43,  51, 59,
+                                            67, 83, 99, 115, 131, 163, 195, 227, 258};
+static const unsigned char zc_length_bits[] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1,
+                                               1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
+                                               4, 4, 4, 4, 5, 5, 5, 5, 0};
+static const unsigned short zc_distances[] = {
+    1,    2,    3,    4,    5,    7,    9,    13,    17,    25,
+    33,   49,   65,   97,   129,  193,  257,  385,   513,   769,
+    1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+static const unsigned char zc_distance_bits[] = {0, 0, 0,  0,  1,  1,  2,  2,  3,  3,
+                                                 4, 4, 5,  5,  6,  6,  7,  7,  8,  8,
+                                                 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+
+enum { ZC_QUICK_LITERAL = 10, ZC_QUICK_DISTANCE = 8 };
+
+/* Index every short code by its next input bits. An entry holds the symbol and
+ * its length, or zero for a longer or unused code. */
+static void zc_quick_table(uint16_t *quick, unsigned width, const Huffman *table) {
+  unsigned code = 0, index = 0;
+  memset(quick, 0, sizeof *quick << width);
+  for (unsigned length = 1; length <= width; length++) {
+    for (unsigned at = 0; at < table->count[length]; at++, code++) {
+      unsigned back = 0;
+      for (unsigned bit = 0; bit < length; bit++) {
+        back |= ((code >> bit) & 1) << (length - 1 - bit);
+      }
+      for (; back < 1u << width; back += 1u << length) {
+        quick[back] = (uint16_t)(table->symbols[index + at] << 4 | length);
+      }
+    }
+    index += table->count[length];
+    code <<= 1;
+  }
+}
+
+/* Find a code that is too long for the table. Zero means none matches. */
+static unsigned zc_long_code(uint64_t hold, const Huffman *table) {
+  unsigned code = 0, first = 0, index = 0;
+  for (unsigned length = 1; length <= 15; length++) {
+    code |= (unsigned)(hold >> (length - 1)) & 1;
+    unsigned count = table->count[length];
+    if (code >= first && code - first < count) {
+      return (unsigned)table->symbols[index + code - first] << 4 | length;
+    }
+    index += count;
+    first = (first + count) << 1;
+    code <<= 1;
+  }
+  return 0;
+}
+
+/* Decode while whole symbols fit in the input and output at hand. Returns 1 at
+ * the end of the block. Anything unusual is left unread for codes(). */
+static int zc_quick_codes(Inflate *stream, const Huffman *literal,
+                          const Huffman *distance, const uint16_t *literals,
+                          const uint16_t *distances) {
+  const unsigned char *input = stream->input;
+  size_t offset = stream->offset, produced = stream->produced, used = stream->used;
+  uint64_t hold = stream->bits;
+  unsigned count = stream->count;
+  int ended = 0;
+  while (stream->length - offset >= 16 && sizeof stream->output - used > 258 &&
+         stream->expected - produced > 258) {
+    while (count < 48) {
+      hold |= (uint64_t)input[offset++] << count;
+      count += 8;
+    }
+    unsigned entry = literals[hold & ((1u << ZC_QUICK_LITERAL) - 1)];
+    if (!entry && !(entry = zc_long_code(hold, literal))) {
+      break;
+    }
+    unsigned value = entry >> 4, taken = entry & 15;
+    size_t cursor = produced & 32767;
+    if (value < 256) {
+      stream->window[cursor] = (unsigned char)value;
+      stream->output[used++] = (unsigned char)value;
+      produced++;
+      hold >>= taken;
+      count -= taken;
+      continue;
+    }
+    if (value == 256) {
+      hold >>= taken;
+      count -= taken;
+      ended = 1;
+      break;
+    }
+    if (value > 285) {
+      break;
+    }
+    unsigned slot = value - 257, extra = zc_length_bits[slot];
+    uint64_t rest = hold >> taken;
+    unsigned length = zc_lengths[slot] + ((unsigned)rest & ((1u << extra) - 1));
+    rest >>= extra;
+    taken += extra;
+    entry = distances[rest & ((1u << ZC_QUICK_DISTANCE) - 1)];
+    if (!entry && !(entry = zc_long_code(rest, distance))) {
+      break;
+    }
+    value = entry >> 4;
+    if (value >= 30) {
+      break;
+    }
+    rest >>= entry & 15;
+    extra = zc_distance_bits[value];
+    size_t back = zc_distances[value] + ((unsigned)rest & ((1u << extra) - 1));
+    if (back > produced) {
+      break;
+    }
+    taken += (entry & 15) + extra;
+    hold >>= taken;
+    count -= taken;
+    unsigned char *out = stream->output + used;
+    if (back <= cursor && length <= sizeof stream->window - cursor) {
+      ziran_zip_match(stream->window + cursor, back, length);
+      memcpy(out, stream->window + cursor, length);
+    } else {
+      for (unsigned at = 0; at < length; at++) {
+        unsigned char byte = stream->window[(produced + at - back) & 32767];
+        stream->window[(produced + at) & 32767] = byte;
+        out[at] = byte;
+      }
+    }
+    produced += length;
+    used += length;
+  }
+  /* Return the whole bytes read ahead. */
+  stream->offset = offset - (count >> 3);
+  stream->count = count & 7;
+  stream->bits = (unsigned)hold & ((1u << stream->count) - 1);
+  stream->produced = produced;
+  stream->used = used;
+  return ended;
+}
+
 static int codes(Inflate *stream, const Huffman *literal, const Huffman *distance) {
-  static const unsigned short lengths[] = {3,  4,  5,  6,   7,   8,   9,   10,  11, 13,
-                                           15, 17, 19, 23,  27,  31,  35,  43,  51, 59,
-                                           67, 83, 99, 115, 131, 163, 195, 227, 258};
-  static const unsigned char length_bits[] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1,
-                                              1, 1, 2, 2, 2, 2, 3, 3, 3, 3,
-                                              4, 4, 4, 4, 5, 5, 5, 5, 0};
-  static const unsigned short distances[] = {
-      1,    2,    3,    4,    5,    7,    9,    13,    17,    25,
-      33,   49,   65,   97,   129,  193,  257,  385,   513,   769,
-      1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
-  static const unsigned char distance_bits[] = {0, 0, 0,  0,  1,  1,  2,  2,  3,  3,
-                                                4, 4, 5,  5,  6,  6,  7,  7,  8,  8,
-                                                9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+  uint16_t literals[1 << ZC_QUICK_LITERAL], distances[1 << ZC_QUICK_DISTANCE];
+  if (!stream->ring) {
+    zc_quick_table(literals, ZC_QUICK_LITERAL, literal);
+    zc_quick_table(distances, ZC_QUICK_DISTANCE, distance);
+  }
   for (;;) {
+    if (!stream->ring && zc_quick_codes(stream, literal, distance, literals, distances)) {
+      return 1;
+    }
     int value = symbol(stream, literal);
     if (value < 0 || value > 285) {
       stream->error = "invalid literal/length code";
@@ -160,21 +291,21 @@ static int codes(Inflate *stream, const Huffman *literal, const Huffman *distanc
       continue;
     }
     unsigned slot = (unsigned)value - 257;
-    int extra = bits(stream, length_bits[slot]);
+    int extra = bits(stream, zc_length_bits[slot]);
     if (extra < 0) {
       return 0;
     }
-    unsigned length = lengths[slot] + (unsigned)extra;
+    unsigned length = zc_lengths[slot] + (unsigned)extra;
     value = symbol(stream, distance);
     if (value < 0 || value >= 30) {
       stream->error = "invalid distance code";
       return 0;
     }
-    extra = bits(stream, distance_bits[value]);
+    extra = bits(stream, zc_distance_bits[value]);
     if (extra < 0) {
       return 0;
     }
-    unsigned back = distances[value] + (unsigned)extra;
+    unsigned back = zc_distances[value] + (unsigned)extra;
     if (back > stream->produced || (stream->ring && back > stream->capacity)) {
       stream->error = "invalid distance too far back";
       return 0;

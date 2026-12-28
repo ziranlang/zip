@@ -948,24 +948,58 @@ ZIRAN_ZIP_API uint8_t *zc_gunzip(const uint8_t *p, size_t size, size_t limit,
   return zc_gunzip_member(p, size, limit, length, NULL, status);
 }
 
-ZIRAN_ZIP_API uint8_t *zc_inflate_zlib(const uint8_t *p, size_t size, size_t limit,
-                                       size_t *length, size_t *consumed) {
+typedef struct {
+  ZiranZipChunk chunk;
+  void *state;
+  uint32_t a, b;
+} ZlibSink;
+
+static int zlib_chunk(void *state, const unsigned char *p, size_t size) {
+  ZlibSink *sink = state;
+  uint32_t a = sink->a, b = sink->b;
+  for (size_t at = 0; at < size;) {
+    size_t end = size - at > 5552 ? at + 5552 : size;
+    for (; at < end; at++) {
+      a += p[at];
+      b += a;
+    }
+    a %= 65521;
+    b %= 65521;
+  }
+  sink->a = a;
+  sink->b = b;
+  return sink->chunk(sink->state, p, size);
+}
+
+ZIRAN_ZIP_API int zc_inflate_zlib_to(const uint8_t *p, size_t size, ZiranZipChunk chunk,
+                                     void *state, size_t *consumed) {
   if (size < 6 || (p[0] & 15) != 8 || p[0] > 120 || (p[1] & 32) ||
       (p[0] * 256 + p[1]) % 31) {
-    return NULL;
+    return 0;
   }
-  Output o = {.data = malloc(1), .limit = limit};
+  ZlibSink sink = {chunk, state, 1, 0};
   size_t used = 0;
-  if (o.data &&
-      ziran_zip_inflate_member(p + 2, size - 2, SIZE_MAX, append, &o, &used) == 1 &&
-      size - 2 - used >= 4) {
-    const uint8_t *sum = p + 2 + used;
-    if (adler(o.data, o.size) ==
-        ((uint32_t)sum[0] << 24 | sum[1] << 16 | sum[2] << 8 | sum[3])) {
-      *length = o.size;
-      *consumed = used + 6;
-      return o.data;
-    }
+  int status =
+      ziran_zip_inflate_member(p + 2, size - 2, SIZE_MAX, zlib_chunk, &sink, &used);
+  if (status != 1) {
+    return status;
+  }
+  const uint8_t *sum = p + 2 + used;
+  if (size - 2 - used < 4 ||
+      (sink.b << 16 | sink.a) !=
+          ((uint32_t)sum[0] << 24 | sum[1] << 16 | sum[2] << 8 | sum[3])) {
+    return 0;
+  }
+  *consumed = used + 6;
+  return 1;
+}
+
+ZIRAN_ZIP_API uint8_t *zc_inflate_zlib(const uint8_t *p, size_t size, size_t limit,
+                                       size_t *length, size_t *consumed) {
+  Output o = {.data = malloc(1), .limit = limit};
+  if (o.data && zc_inflate_zlib_to(p, size, append, &o, consumed) == 1) {
+    *length = o.size;
+    return o.data;
   }
   free(o.data);
   return NULL;
