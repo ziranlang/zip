@@ -77,6 +77,25 @@ disk and suits many files that can be unpacked again. The module starts no servi
 
 ## From C
 
+`bzip.h` and `xz.h` expose portable bzip2 and LZMA codecs. Link `bzip.c` or
+`xz.c` and call `zc_bunzip_member` or `zc_lz_decode` with an output limit.
+`used` identifies the start of any following member. Free successful results,
+including empty ones. `zc_bzip_read` and `zc_bzip_write` also support block
+streaming. `zc_lz_encode` writes XZ, legacy LZMA, raw LZMA1 or raw LZMA2.
+XZ supports unfiltered and delta-filtered LZMA2 with no check, CRC32, CRC64
+or SHA-256. Other filter chains are rejected. Run `python3 tests/archive-codecs.py`
+for two-way comparisons with Python under address and undefined behavior sanitizers.
+
+The existing DEFLATE engine cannot decode the bzip2 block transform or LZMA
+range coding. These C99 implementations use the common codec status codes and
+`ziran/crypto` for SHA-256. They require no host compression libraries. The
+[legacy randomization table](https://sourceware.org/git/?p=bzip2.git;a=blob;f=randtable.c;hb=bzip2-1.0.8)
+comes from libbzip2 1.0.8 under the [bzip2 license](BZIP2-LICENSE). The XZ
+implementation follows the [XZ format](https://tukaani.org/xz/xz-file-format.txt)
+and [legacy format](https://github.com/tukaani-project/xz/blob/master/doc/lzma-file-format.txt).
+The liblzma decoders were consulted for stream state transitions. No liblzma
+source is included.
+
 `archive.h` reads an archive and `build.h` builds one. Both are plain C99.
 `ziran_zip_parse_limited` takes another size limit than 64 MiB, and
 `ziran_zip_parse_source` reads through a callback instead of from memory. A builder with

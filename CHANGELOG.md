@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- C programs can read and write bzip2, XZ, legacy LZMA and raw LZMA streams.
+
 - Decode DEFLATE with lookup tables and add `zc_inflate_zlib_to`, which hands over one large zlib stream in pieces.
 - C programs can read one zlib stream from a larger file with `zc_inflate_zlib`.
 - Compress DEFLATE, zlib and gzip with lazy matching and dynamic Huffman codes. Levels 0 to 9 write the same stream as zlib.
