@@ -16,6 +16,29 @@ Node's output. The decoder checks the checksum and size of each gzip member,
 including concatenated members. `maxOutputLength` bounds the combined result.
 This entry works on whole buffers. Streams and Zstandard remain unsupported.
 
+## Zstandard in C99
+
+Include `<zstd.h>` in a Ziran C99 program. `tests/zstd.c` shows the complete
+streaming loop. Set the compression level and optional pledged size before
+starting a frame. Advance input and output by their `pos` fields and repeat
+`ZSTD_e_end` until it returns zero. On read, a nonzero, non-error result at
+EOF still needs input or output space. Check for errors before publishing
+output because the optional checksum follows the last block.
+
+`zstd.c` implements [RFC 8878](https://www.rfc-editor.org/rfc/rfc8878)
+with a block-local LZ match finder and predefined FSE tables for encoding.
+Levels 1–3 increase the hash table range. Higher levels use the same search
+as level 3. The decoder supports raw, RLE and compressed blocks, Huffman
+literals, repeat tables, skippable frames and windows through 128 MiB.
+Dictionary IDs requiring external dictionaries are rejected.
+
+ZIP already owns the portable stream codecs. None implements this format.
+We checked libzstd 1.5.7 (BSD-3-Clause or GPL-2.0) for wire tables and API
+behavior and Go 1.24 internal/zstd (BSD-3-Clause) for entropy decoding.
+The C99 implementation uses no external codec at runtime. To compare both
+wire directions with libzstd, run `cc -std=c99 tests/zstd-interop.c -lzstd
+-o build/zstd-interop && build/zstd-interop` from this directory.
+
 ## ZIP archives
 
 `open(root, name, limits)` from `ziran/zip/zip` reads a regular archive previously

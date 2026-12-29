@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Stream Zstandard frames from C99, including frame sizes and checksum validation.
+
 - Speed up adding and finding files in large ZIP archives while preserving directory order.
 
 - Reuse fixed DEFLATE tables across reads and preserve unread input when a streaming reader rejects an output window.

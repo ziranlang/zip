@@ -2,7 +2,7 @@
   "format": 1,
   "name": "ziran/zip",
   "license": "BSD-3-Clause AND Zlib AND bzip2-1.0.6",
-  "description": "Read and write ZIP archives and work with gzip, bzip2, XZ and LZMA streams.",
+  "description": "Read and write ZIP archives and work with gzip, bzip2, XZ, LZMA and Zstandard streams.",
   "dependencies": {
     "ziran/bytes": "6ebcb932c40e84bbbb3b9e5648373d6ceb7420e8",
     "ziran/crypto": "d03cb3ed0b8487d12e79477c6b11d7c5e9109ed8",
@@ -23,7 +23,7 @@
     "native": "native.json",
     "include": [
       "files.c", "files.h", "codecs.h", "deflate.h", "archive.h", "build.h",
-      "bzip.c", "bzip.h", "xz.c", "xz.h"
+      "bzip.c", "bzip.h", "xz.c", "xz.h", "zstd.c"
     ]
   },
   "assets": ["LICENSE", "ZLIB-LICENSE", "BZIP2-LICENSE"]
