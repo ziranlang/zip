@@ -64,16 +64,60 @@ static void compare_window(size_t size, size_t step, size_t reject, int bits) {
   assert(inflateBackEnd(&z) == Z_OK);
 }
 
-static size_t encode(int level) {
+static size_t compress_raw(int level, unsigned length, int strategy) {
   z_stream z = {0};
-  assert(deflateInit2(&z, level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) == Z_OK);
+  assert(deflateInit2(&z, level, Z_DEFLATED, -15, 8, strategy) == Z_OK);
   z.next_out = packed;
   z.avail_out = sizeof packed;
   z.next_in = plain;
-  z.avail_in = SIZE;
+  z.avail_in = length;
   assert(deflate(&z, Z_FINISH) == Z_STREAM_END);
   assert(deflateEnd(&z) == Z_OK);
   return z.total_out;
+}
+
+static size_t encode(int level) {
+  return compress_raw(level, SIZE, Z_DEFAULT_STRATEGY);
+}
+
+static void check_fixed(int bench) {
+  /* Repeat the first 80 bytes to discourage stored blocks. The long
+   * case includes every possible byte value. */
+  for (unsigned i = 0; i < 4096; i++) {
+    plain[i] = (unsigned char)(i < 160 ? i % 80 : i - 160);
+  }
+  const unsigned sizes[] = {0, 1, 32, 143, 144, 145, 257, 258, 259, 4096};
+  for (unsigned i = 0; i < sizeof sizes / sizeof *sizes; i++) {
+    unsigned length = sizes[i];
+    size_t n = compress_raw(6, length, Z_FIXED);
+    assert((packed[0] & 7) == 3);
+    packed[n] = 0xff;
+    packed[n + 1] = 0xa5;
+    if (!bench) {
+      compare_window(n + 2, 1, 0, 15);
+      compare_window(n + 2, n + 2, 0, 15);
+      for (size_t cut = 0; cut < n; cut++) {
+        compare_window(cut, 7, 0, 15);
+      }
+      assert(!ziran_zip_inflate(packed, n + 2, length, NULL, NULL));
+      if (length) {
+        assert(!ziran_zip_inflate(packed, n, length - 1, NULL, NULL));
+      }
+    }
+    int rounds = bench && (length == 32 || length == 4096) ? 8192 : 1;
+    clock_t start = clock();
+    for (int j = 0; j < rounds; j++) {
+      Transfer t = {0};
+      size_t consumed = 0;
+      assert(ziran_zip_inflate_member(packed, n + 2, length, receive, &t, &consumed) ==
+             1);
+      assert(consumed == n && t.written == length);
+    }
+    if (rounds > 1) {
+      printf("fixed-%u member %.3f ns/member\n", length,
+             (clock() - start) * 1e9 / CLOCKS_PER_SEC / rounds);
+    }
+  }
 }
 
 static void run(size_t n, size_t step, int ring) {
@@ -122,6 +166,7 @@ static void check_stored(size_t n) {
 
 int main(int argc, char **argv) {
   int bench = argc == 2 && !strcmp(argv[1], "--bench");
+  check_fixed(bench);
   uint32_t x = 47;
   for (size_t i = 0; i < SIZE; i++) {
     x ^= x << 13;

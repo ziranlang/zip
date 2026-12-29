@@ -6,7 +6,6 @@ typedef struct {
   const unsigned char *input;
   size_t length, offset;
   unsigned bits, count;
-  unsigned char window[32768], output[16384];
   size_t produced, expected, used;
   ZiranZipChunk chunk;
   void *state;
@@ -17,7 +16,17 @@ typedef struct {
   size_t capacity;
   const char *error;
   int exhausted;
+  /* Only produced bytes are read. Leave the history and output uninitialized. */
+  unsigned char window[32768], output[16384];
 } Inflate;
+
+static void start_inflate(Inflate *stream, size_t expected, ZiranZipChunk chunk,
+                          void *state) {
+  memset(stream, 0, offsetof(Inflate, window));
+  stream->expected = expected;
+  stream->chunk = chunk;
+  stream->state = state;
+}
 
 typedef struct {
   unsigned short count[16], symbols[288];
@@ -220,6 +229,66 @@ static unsigned zc_long_code(uint64_t hold, const Huffman *table) {
   return 0;
 }
 
+/* RFC 1951 fixed codes, expanded in wire order. The nine-bit prefix is
+ * canonical here, so a seven-bit code occupies four entries, an eight-bit
+ * code two. Fixed blocks need neither a tree build nor a long-code walk. */
+#define ZC_FIXED(n)                                                                    \
+  ((n) < 96    ? (256 + (n) / 4) * 16 + 7                                              \
+   : (n) < 384 ? ((n) / 2 - 48) * 16 + 8                                               \
+   : (n) < 400 ? ((n) / 2 + 88) * 16 + 8                                               \
+               : ((n) - 256) * 16 + 9)
+#define ZC_OFFSET(n) ((n) * 16 + 5)
+#define ZC_REV2(f, n, d) f(n), f(n + d)
+#define ZC_REV4(f, n, d) ZC_REV2(f, n, 2 * d), ZC_REV2(f, n + d, 2 * d)
+#define ZC_REV8(f, n, d) ZC_REV4(f, n, 2 * d), ZC_REV4(f, n + d, 2 * d)
+#define ZC_REV16(f, n, d) ZC_REV8(f, n, 2 * d), ZC_REV8(f, n + d, 2 * d)
+#define ZC_REV32(f, n, d) ZC_REV16(f, n, 2 * d), ZC_REV16(f, n + d, 2 * d)
+#define ZC_REV64(f, n, d) ZC_REV32(f, n, 2 * d), ZC_REV32(f, n + d, 2 * d)
+#define ZC_REV128(f, n, d) ZC_REV64(f, n, 2 * d), ZC_REV64(f, n + d, 2 * d)
+#define ZC_REV256(f, n, d) ZC_REV128(f, n, 2 * d), ZC_REV128(f, n + d, 2 * d)
+#define ZC_REV512(f, n, d) ZC_REV256(f, n, 2 * d), ZC_REV256(f, n + d, 2 * d)
+static const uint16_t fixed_literals[512] = {ZC_REV512(ZC_FIXED, 0, 1)};
+static const uint16_t fixed_distances[32] = {ZC_REV32(ZC_OFFSET, 0, 1)};
+#undef ZC_REV512
+#undef ZC_REV256
+#undef ZC_REV128
+#undef ZC_REV64
+#undef ZC_REV32
+#undef ZC_REV16
+#undef ZC_REV8
+#undef ZC_REV4
+#undef ZC_REV2
+#undef ZC_OFFSET
+#undef ZC_FIXED
+
+typedef struct {
+  const uint16_t *entries;
+  unsigned mask;
+  const Huffman *tree;
+} Codebook;
+
+/* At an input or output boundary, fetch only bytes the symbol actually
+ * needs. A zero-padded lookup can finish before reading the next chunk. */
+static int next_code(Inflate *stream, const Codebook *book) {
+  for (;;) {
+    unsigned entry = book->entries[stream->bits & book->mask];
+    if (!entry) {
+      return symbol(stream, book->tree);
+    }
+    unsigned width = entry & 15;
+    if (width <= stream->count) {
+      stream->bits >>= width;
+      stream->count -= width;
+      return (int)(entry >> 4);
+    }
+    if (!has_input(stream)) {
+      return -1;
+    }
+    stream->bits |= (unsigned)stream->input[stream->offset++] << stream->count;
+    stream->count += 8;
+  }
+}
+
 /* The destination fits before the next wrap. The source can start in the
  * previous lap, including less than one match length ahead of the write head. */
 static void window_match(unsigned char *window, size_t capacity, size_t cursor,
@@ -237,11 +306,17 @@ static void window_match(unsigned char *window, size_t capacity, size_t cursor,
   ziran_zip_match(window + cursor, back, length);
 }
 
+/* The input can be unaligned. Assemble in wire order on every host. */
+static uint64_t input_word(const unsigned char *p) {
+  return (uint64_t)p[0] | (uint64_t)p[1] << 8 | (uint64_t)p[2] << 16 |
+         (uint64_t)p[3] << 24 | (uint64_t)p[4] << 32 | (uint64_t)p[5] << 40 |
+         (uint64_t)p[6] << 48 | (uint64_t)p[7] << 56;
+}
+
 /* Decode while whole symbols fit in the input and output at hand. Returns 1 at
  * the end of the block. Anything unusual is left unread for codes(). */
-static int zc_quick_codes(Inflate *stream, const Huffman *literal,
-                          const Huffman *distance, const uint16_t *literals,
-                          const uint16_t *distances) {
+static int zc_quick_codes(Inflate *stream, const Codebook *literal,
+                          const Codebook *distance) {
   const unsigned char *input = stream->input;
   size_t offset = stream->offset, produced = stream->produced, used = stream->used;
   unsigned char *window = stream->ring ? stream->ring : stream->window;
@@ -250,14 +325,18 @@ static int zc_quick_codes(Inflate *stream, const Huffman *literal,
   uint64_t hold = stream->bits;
   unsigned count = stream->count;
   int ended = 0;
-  while (stream->length - offset >= 16 && limit - used > 258 &&
+  while (stream->length - offset >= 8 && limit - used > 258 &&
          stream->expected - produced > 258) {
-    while (count < 48) {
-      hold |= (uint64_t)input[offset++] << count;
-      count += 8;
+    if (count < 48) {
+      /* A length/distance pair takes at most 48 bits. Count only complete
+       * bytes, so the next refill overlaps any partial high byte. */
+      unsigned bytes = (64 - count) / 8;
+      hold |= input_word(input + offset) << count;
+      offset += bytes;
+      count += bytes * 8;
     }
-    unsigned entry = literals[hold & ((1u << ZC_QUICK_LITERAL) - 1)];
-    if (!entry && !(entry = zc_long_code(hold, literal))) {
+    unsigned entry = literal->entries[hold & literal->mask];
+    if (!entry && !(entry = zc_long_code(hold, literal->tree))) {
       break;
     }
     unsigned value = entry >> 4, taken = entry & 15;
@@ -284,8 +363,8 @@ static int zc_quick_codes(Inflate *stream, const Huffman *literal,
     unsigned length = zc_lengths[slot] + ((unsigned)rest & ((1u << extra) - 1));
     rest >>= extra;
     taken += extra;
-    entry = distances[rest & ((1u << ZC_QUICK_DISTANCE) - 1)];
-    if (!entry && !(entry = zc_long_code(rest, distance))) {
+    entry = distance->entries[rest & distance->mask];
+    if (!entry && !(entry = zc_long_code(rest, distance->tree))) {
       break;
     }
     value = entry >> 4;
@@ -320,18 +399,14 @@ static int zc_quick_codes(Inflate *stream, const Huffman *literal,
   return ended;
 }
 
-static int codes(Inflate *stream, const Huffman *literal, const Huffman *distance) {
-  uint16_t literals[1 << ZC_QUICK_LITERAL], distances[1 << ZC_QUICK_DISTANCE];
-  int quick = !stream->ring || stream->capacity > 258;
-  if (quick) {
-    zc_quick_table(literals, ZC_QUICK_LITERAL, literal);
-    zc_quick_table(distances, ZC_QUICK_DISTANCE, distance);
-  }
+static int codes(Inflate *stream, const Codebook *literal, const Codebook *distance) {
   for (;;) {
-    if (quick && zc_quick_codes(stream, literal, distance, literals, distances)) {
+    if (stream->expected - stream->produced > 258 &&
+        stream->length - stream->offset >= 8 &&
+        zc_quick_codes(stream, literal, distance)) {
       return 1;
     }
-    int value = symbol(stream, literal);
+    int value = next_code(stream, literal);
     if (value < 0 || value > 285) {
       stream->error = "invalid literal/length code";
       return 0;
@@ -352,7 +427,7 @@ static int codes(Inflate *stream, const Huffman *literal, const Huffman *distanc
       return 0;
     }
     unsigned length = zc_lengths[slot] + (unsigned)extra;
-    value = symbol(stream, distance);
+    value = next_code(stream, distance);
     if (value < 0 || value >= 30) {
       stream->error = "invalid distance code";
       return 0;
@@ -493,17 +568,18 @@ static int inflate_stream(Inflate *stream, size_t *consumed) {
         return accepted;
       }
     } else {
-      if (kind == 1) {
-        unsigned char lengths[320];
-        for (unsigned at = 0; at < 320; at++) {
-          lengths[at] = at < 144 ? 8 : at < 256 ? 9 : at < 280 ? 7 : at < 288 ? 8 : 5;
+      uint16_t literals[1 << ZC_QUICK_LITERAL], distances[1 << ZC_QUICK_DISTANCE];
+      Codebook lit = {fixed_literals, 511, NULL}, dist = {fixed_distances, 31, NULL};
+      if (kind == 2) {
+        if (!dynamic(stream, &literal, &distance)) {
+          return 0;
         }
-        tree(&literal, lengths, 288, 1);
-        tree(&distance, lengths + 288, 32, 1);
-      } else if (!dynamic(stream, &literal, &distance)) {
-        return 0;
+        zc_quick_table(literals, ZC_QUICK_LITERAL, &literal);
+        zc_quick_table(distances, ZC_QUICK_DISTANCE, &distance);
+        lit = (Codebook){literals, (1u << ZC_QUICK_LITERAL) - 1, &literal};
+        dist = (Codebook){distances, (1u << ZC_QUICK_DISTANCE) - 1, &distance};
       }
-      int accepted = codes(stream, &literal, &distance);
+      int accepted = codes(stream, &lit, &dist);
       if (accepted != 1) {
         return accepted;
       }
@@ -534,15 +610,14 @@ ZIRAN_ZIP_API int ziran_zip_inflate_window(const unsigned char **bytes, size_t *
   if (!more || !chunk || !ring || !capacity || (capacity & (capacity - 1))) {
     return 0;
   }
-  Inflate stream = {.input = *bytes,
-                    .length = *bytes ? *length : 0,
-                    .expected = SIZE_MAX,
-                    .chunk = chunk,
-                    .state = state,
-                    .more = more,
-                    .source = source,
-                    .ring = ring,
-                    .capacity = capacity};
+  Inflate stream;
+  start_inflate(&stream, SIZE_MAX, chunk, state);
+  stream.input = *bytes;
+  stream.length = *bytes ? *length : 0;
+  stream.more = more;
+  stream.source = source;
+  stream.ring = ring;
+  stream.capacity = capacity;
   size_t consumed;
   int status = inflate_stream(&stream, &consumed);
   if (stream.used && !chunk(state, ring, stream.used) && status == 1) {
@@ -560,22 +635,20 @@ ZIRAN_ZIP_API int ziran_zip_inflate_window(const unsigned char **bytes, size_t *
 ZIRAN_ZIP_API int ziran_zip_inflate_member(const unsigned char *input, size_t length,
                                            size_t expected, ZiranZipChunk chunk,
                                            void *state, size_t *consumed) {
-  Inflate stream = {.input = input,
-                    .length = length,
-                    .expected = expected,
-                    .chunk = chunk,
-                    .state = state};
+  Inflate stream;
+  start_inflate(&stream, expected, chunk, state);
+  stream.input = input;
+  stream.length = length;
   return inflate_stream(&stream, consumed);
 }
 
 ZIRAN_ZIP_API int ziran_zip_inflate_from(ZiranZipInput input, void *source,
                                          size_t expected, ZiranZipChunk chunk,
                                          void *state) {
-  Inflate stream = {.expected = expected,
-                    .chunk = chunk,
-                    .state = state,
-                    .more = input,
-                    .source = source};
+  Inflate stream;
+  start_inflate(&stream, expected, chunk, state);
+  stream.more = input;
+  stream.source = source;
   return inflate_stream(&stream, NULL);
 }
 

@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-- Decode DEFLATE blocks faster and preserve unread input when a streaming reader rejects an output window.
+- Reuse fixed DEFLATE tables across reads and preserve unread input when a streaming reader rejects an output window.
 
 - Compress ZIP files faster with faster DEFLATE matching and eight-byte CRC-32 updates.
 

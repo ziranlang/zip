@@ -95,3 +95,29 @@ use `ziran_zip_inflate_window` with a caller-owned 32 KiB history.
 The last three inputs use level 6. The small change for buffered literals is
 within run-to-run variation. These timings cover raw streams in memory and
 exclude archive parsing, checksums, storage and application startup.
+
+### Fixed tables and word refills
+
+`python3 -B tests/benchmarks/inflate.py` compares `7dce2b1` with the current
+decoder. Both builds first run the same correctness checks. Nine alternating
+pairs on Linux x86-64 measured the medians below. Each short test decodes
+8,192 complete fixed-code members and checks the output and consumed length,
+leaving two trailing bytes unread. Compression is outside the timer.
+
+| Member | Before (ns) | After (ns) | Speedup |
+| --- | ---: | ---: | ---: |
+| 32 bytes | 2320.557 | 134.399 | 17.27× |
+| 4,096 bytes | 2582.764 | 665.283 | 3.88× |
+
+The same run measured the 1 MiB inputs above in CPU microseconds per MiB.
+
+| Input | Buffered before → after | Window before → after |
+| --- | ---: | ---: |
+| Stored noise | 30.875 → 32.250 | 27.688 → 26.750 |
+| Noise then cycle | 105.812 → 98.750 | 92.562 → 82.438 |
+| Repeated byte | 66.938 → 64.625 | 48.812 → 47.250 |
+| Six-bit literals | 2563.438 → 2282.562 | 2418.188 → 2224.625 |
+
+The largest gain is specific to small members that used to rebuild the same
+Huffman tables and clear 48 KiB per call. Buffered stored noise was 4.5%
+slower in this run. Stored blocks bypass the Huffman decoder entirely.
