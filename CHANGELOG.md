@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Decode DEFLATE blocks faster and preserve unread input when a streaming reader rejects an output window.
+
 - Compress ZIP files faster with faster DEFLATE matching and eight-byte CRC-32 updates.
 
 - C programs can read and write bzip2, XZ, legacy LZMA and raw LZMA streams.

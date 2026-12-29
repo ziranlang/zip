@@ -33,6 +33,10 @@ def main() -> int:
             ["cc", "-g", "-O1", "-std=c99", "-Wall", "-Wextra", "-fsanitize=address,undefined",
              "-o", root / "deflate", HERE / "deflate.c", MODULE / "codecs.c", MODULE / "deflate.c",
              "-lz"], check=True)
+        subprocess.run(
+            ["cc", "-g", "-O1", "-std=c99", "-Wall", "-Wextra", "-fsanitize=address,undefined",
+             "-o", root / "inflate", HERE / "inflate.c", MODULE / "deflate.c", "-lz"], check=True)
+        subprocess.run([root / "inflate"], check=True)
         subprocess.run([root / "deflate", MODULE / "codecs.c", MODULE / "README.md"], check=True)
         (root / "in").mkdir()
         for name, data in files.items():

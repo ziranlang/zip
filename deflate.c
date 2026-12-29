@@ -103,16 +103,21 @@ static int symbol(Inflate *stream, const Huffman *table) {
   return -1;
 }
 
+static int flush_output(Inflate *stream) {
+  size_t length = stream->used;
+  stream->used = 0;
+  return !stream->chunk ||
+         stream->chunk(stream->state, stream->ring ? stream->ring : stream->output,
+                       length);
+}
+
 static int output(Inflate *stream, unsigned char byte) {
   if (stream->produced == stream->expected) {
     return 0;
   }
   if (stream->ring) {
-    if (stream->used == stream->capacity) {
-      stream->used = 0;
-      if (!stream->chunk(stream->state, stream->ring, stream->capacity)) {
-        return -1;
-      }
+    if (stream->used == stream->capacity && !flush_output(stream)) {
+      return -1;
     }
     stream->ring[stream->used++] = byte;
     stream->produced++;
@@ -120,11 +125,45 @@ static int output(Inflate *stream, unsigned char byte) {
   }
   stream->window[stream->produced++ & 32767] = byte;
   stream->output[stream->used++] = byte;
-  if (stream->used == sizeof stream->output) {
-    if (stream->chunk && !stream->chunk(stream->state, stream->output, stream->used)) {
+  if (stream->used == sizeof stream->output && !flush_output(stream)) {
+    return -1;
+  }
+  return 1;
+}
+
+/* Stored bytes still belong to the history of subsequent compressed blocks.
+ * The internal output chunks divide the history window exactly. */
+static int stored_bytes(Inflate *stream, size_t remaining) {
+  unsigned char *out = stream->ring ? stream->ring : stream->output;
+  size_t capacity = stream->ring ? stream->capacity : sizeof stream->output;
+  while (remaining) {
+    if (!has_input(stream)) {
+      return 0;
+    }
+    /* inflateBack obtains input before flushing the caller's window. A rejected
+     * window must leave the next byte available to the caller. */
+    if (stream->used == capacity && !flush_output(stream)) {
       return -1;
     }
-    stream->used = 0;
+    size_t count = stream->length - stream->offset;
+    if (count > remaining) {
+      count = remaining;
+    }
+    if (count > capacity - stream->used) {
+      count = capacity - stream->used;
+    }
+    const unsigned char *input = stream->input + stream->offset;
+    memcpy(out + stream->used, input, count);
+    if (!stream->ring) {
+      memcpy(stream->window + (stream->produced & 32767), input, count);
+    }
+    stream->offset += count;
+    stream->produced += count;
+    stream->used += count;
+    remaining -= count;
+    if (!stream->ring && stream->used == capacity && !flush_output(stream)) {
+      return -1;
+    }
   }
   return 1;
 }
@@ -181,6 +220,23 @@ static unsigned zc_long_code(uint64_t hold, const Huffman *table) {
   return 0;
 }
 
+/* The destination fits before the next wrap. The source can start in the
+ * previous lap, including less than one match length ahead of the write head. */
+static void window_match(unsigned char *window, size_t capacity, size_t cursor,
+                         size_t back, size_t length) {
+  if (back > cursor) {
+    size_t tail = back - cursor;
+    size_t count = length < tail ? length : tail;
+    memmove(window + cursor, window + (capacity - tail), count);
+    if (length == count) {
+      return;
+    }
+    cursor += count;
+    length -= count;
+  }
+  ziran_zip_match(window + cursor, back, length);
+}
+
 /* Decode while whole symbols fit in the input and output at hand. Returns 1 at
  * the end of the block. Anything unusual is left unread for codes(). */
 static int zc_quick_codes(Inflate *stream, const Huffman *literal,
@@ -188,10 +244,13 @@ static int zc_quick_codes(Inflate *stream, const Huffman *literal,
                           const uint16_t *distances) {
   const unsigned char *input = stream->input;
   size_t offset = stream->offset, produced = stream->produced, used = stream->used;
+  unsigned char *window = stream->ring ? stream->ring : stream->window;
+  size_t capacity = stream->ring ? stream->capacity : sizeof stream->window;
+  size_t limit = stream->ring ? capacity : sizeof stream->output;
   uint64_t hold = stream->bits;
   unsigned count = stream->count;
   int ended = 0;
-  while (stream->length - offset >= 16 && sizeof stream->output - used > 258 &&
+  while (stream->length - offset >= 16 && limit - used > 258 &&
          stream->expected - produced > 258) {
     while (count < 48) {
       hold |= (uint64_t)input[offset++] << count;
@@ -202,10 +261,10 @@ static int zc_quick_codes(Inflate *stream, const Huffman *literal,
       break;
     }
     unsigned value = entry >> 4, taken = entry & 15;
-    size_t cursor = produced & 32767;
+    size_t cursor = produced & (capacity - 1);
     if (value < 256) {
-      stream->window[cursor] = (unsigned char)value;
-      stream->output[used++] = (unsigned char)value;
+      window[cursor] = (unsigned char)value;
+      used++;
       produced++;
       hold >>= taken;
       count -= taken;
@@ -236,25 +295,21 @@ static int zc_quick_codes(Inflate *stream, const Huffman *literal,
     rest >>= entry & 15;
     extra = zc_distance_bits[value];
     size_t back = zc_distances[value] + ((unsigned)rest & ((1u << extra) - 1));
-    if (back > produced) {
+    if (back > produced || back > capacity) {
       break;
     }
     taken += (entry & 15) + extra;
     hold >>= taken;
     count -= taken;
-    unsigned char *out = stream->output + used;
-    if (back <= cursor && length <= sizeof stream->window - cursor) {
-      ziran_zip_match(stream->window + cursor, back, length);
-      memcpy(out, stream->window + cursor, length);
-    } else {
-      for (unsigned at = 0; at < length; at++) {
-        unsigned char byte = stream->window[(produced + at - back) & 32767];
-        stream->window[(produced + at) & 32767] = byte;
-        out[at] = byte;
-      }
-    }
+    window_match(window, capacity, cursor, back, length);
     produced += length;
     used += length;
+  }
+  /* No output chunk spans the end of the history. Copy its decoded span
+   * once, keeping the caller's output separate from subsequent matches. */
+  if (!stream->ring && used != stream->used) {
+    memcpy(stream->output + stream->used, window + (stream->produced & 32767),
+           used - stream->used);
   }
   /* Return the whole bytes read ahead. */
   stream->offset = offset - (count >> 3);
@@ -267,13 +322,13 @@ static int zc_quick_codes(Inflate *stream, const Huffman *literal,
 
 static int codes(Inflate *stream, const Huffman *literal, const Huffman *distance) {
   uint16_t literals[1 << ZC_QUICK_LITERAL], distances[1 << ZC_QUICK_DISTANCE];
-  if (!stream->ring) {
+  int quick = !stream->ring || stream->capacity > 258;
+  if (quick) {
     zc_quick_table(literals, ZC_QUICK_LITERAL, literal);
     zc_quick_table(distances, ZC_QUICK_DISTANCE, distance);
   }
   for (;;) {
-    if (!stream->ring &&
-        zc_quick_codes(stream, literal, distance, literals, distances)) {
+    if (quick && zc_quick_codes(stream, literal, distance, literals, distances)) {
       return 1;
     }
     int value = symbol(stream, literal);
@@ -314,12 +369,16 @@ static int codes(Inflate *stream, const Huffman *literal, const Huffman *distanc
     if (length > stream->expected - stream->produced) {
       return 0;
     }
-    size_t cursor = stream->produced & 32767;
-    if (!stream->ring && back <= cursor && length <= sizeof stream->window - cursor &&
-        length < sizeof stream->output - stream->used) {
-      unsigned char *dest = stream->window + cursor;
-      ziran_zip_match(dest, back, length);
-      memcpy(stream->output + stream->used, dest, length);
+    size_t space = stream->ring ? stream->capacity - stream->used
+                                : sizeof stream->output - stream->used;
+    if (length < space || (stream->ring && length == space)) {
+      if (stream->ring) {
+        window_match(stream->ring, stream->capacity, stream->used, back, length);
+      } else {
+        size_t cursor = stream->produced & 32767;
+        window_match(stream->window, sizeof stream->window, cursor, back, length);
+        memcpy(stream->output + stream->used, stream->window + cursor, length);
+      }
       stream->produced += length;
       stream->used += length;
       continue;
@@ -429,14 +488,9 @@ static int inflate_stream(Inflate *stream, size_t *consumed) {
         stream->error = "invalid stored block lengths";
         return 0;
       }
-      while (size--) {
-        if (!has_input(stream)) {
-          return 0;
-        }
-        int accepted = output(stream, stream->input[stream->offset++]);
-        if (accepted != 1) {
-          return accepted;
-        }
+      int accepted = stored_bytes(stream, (size_t)size);
+      if (accepted != 1) {
+        return accepted;
       }
     } else {
       if (kind == 1) {

@@ -70,3 +70,28 @@ All 192 exports per workload, including warm-ups, matched the hashes above.
 The same zlib, openpyxl and pixel checks passed. These are modest improvements
 of 1.5–2.3% in total CPU time, far short of 10×. Compare within this run only.
 Absolute timings changed substantially with host load between experiments.
+
+## Streaming DEFLATE reads
+
+Run the probe from `modules/zip` with `cc -O2 -std=c99 tests/inflate.c deflate.c
+-lz -o "$TMPDIR/inflate"` and `"$TMPDIR/inflate" --bench`. Without the option,
+the probe compares partial reads, callback failures, window wraparound and the
+unread suffix with system zlib. The sanitizer suite runs this comparison too.
+
+On Linux x86-64, nine alternating pairs compared `dfd1ef1` and the updated
+C99 decoder. Each process warmed up once and decoded each 1 MiB input 16
+times in 4,093-byte pieces. Median process CPU microseconds per MiB include
+checking every delivered byte. Generation with zlib 1.3.1 and file I/O are
+outside the timer. Buffered reads use `ziran_zip_inflate_from`. Window reads
+use `ziran_zip_inflate_window` with a caller-owned 32 KiB history.
+
+| Input | Buffered before → after | Speedup | Window before → after | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Stored noise, level 0 | 2368.00 → 36.31 | 65.21× | 2432.88 → 29.62 | 82.12× |
+| Noise then an 8,191-byte cycle | 378.12 → 129.25 | 2.93× | 2005.00 → 98.25 | 20.41× |
+| One repeated byte | 107.25 → 87.12 | 1.23× | 1900.56 → 55.31 | 34.36× |
+| Random six-bit literals | 3186.06 → 3116.88 | 1.02× | 13358.81 → 2886.12 | 4.63× |
+
+The last three inputs use level 6. The small change for buffered literals is
+within run-to-run variation. These timings cover raw streams in memory and
+exclude archive parsing, checksums, storage and application startup.
