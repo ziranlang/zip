@@ -121,3 +121,24 @@ The same run measured the 1 MiB inputs above in CPU microseconds per MiB.
 The largest gain is specific to small members that used to rebuild the same
 Huffman tables and clear 48 KiB per call. Buffered stored noise was 4.5%
 slower in this run. Stored blocks bypass the Huffman decoder entirely.
+
+## Directory indexing
+
+Run `python3 -B tests/benchmarks/directory.py` from `modules/zip`. The probe
+compares `a1bd765` with the current code using nine alternating pairs after a
+warm-up. These are median process CPU microseconds per archive on Linux x86-64
+with `cc -O2`. Writing includes checking for duplicates before each stored
+entry. Reading includes opening the archive through a memory-backed source,
+looking up each entry in reverse order, reading it and checking its bytes and
+CRC. Both phases include index construction and exclude disk I/O. Python
+verified all 8,192 names, their order and payloads. The two archives were
+byte-identical.
+
+| Files | Write before → after | Speedup | Read before → after | Speedup |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 0.662 → 0.631 | 1.05× | 2.102 → 1.855 | 1.13× |
+| 1,024 | 914.750 → 120.250 | 7.61× | 956.250 → 221.500 | 4.32× |
+| 8,192 | 42059 → 1139 | 36.93× | 45307 → 2225 | 20.36× |
+
+The input uses short, equal-length names and payloads. Compression, larger
+payloads and file I/O will reduce the proportion of time spent on names.

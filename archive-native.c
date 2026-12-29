@@ -111,13 +111,9 @@ static size_t find_entry(ZxRuntime *r, Reader *reader, ZxValue name) {
     fail(r, "expected an entry name");
   }
   char *wanted = zip_request_text(r, name);
-  size_t at = 0, count = reader->archive.count;
-  while (wanted && at < count &&
-         strcmp(reader->archive.entries[at].name, wanted) != 0) {
-    at++;
-  }
+  size_t at = wanted ? ziran_zip_find(&reader->archive, wanted) : reader->archive.count;
   free(wanted);
-  if (!wanted || at == count) {
+  if (at == reader->archive.count) {
     fail(r, "entry is absent");
   }
   return at;

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Speed up adding and finding files in large ZIP archives while preserving directory order.
+
 - Reuse fixed DEFLATE tables across reads and preserve unread input when a streaming reader rejects an output window.
 
 - Compress ZIP files faster with faster DEFLATE matching and eight-byte CRC-32 updates.

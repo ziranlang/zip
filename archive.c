@@ -247,24 +247,57 @@ static int by_place(const void *left, const void *right) {
 
 static int separate_entries(ZiranZipArchive *archive) {
   size_t count = archive->count;
-  const ZiranZipEntry **order = malloc((count ? count : 1) * sizeof *order);
+  if (!count) {
+    return 1;
+  }
+  const ZiranZipEntry **order = malloc(count * sizeof *order);
   if (!order) {
     return failure(archive, "out of memory");
   }
+  int ordered = 1;
   for (size_t index = 0; index < count; index++) {
     order[index] = archive->entries + index;
+    if (index && order[index - 1]->local_end > order[index]->local_offset) {
+      ordered = 0;
+    }
   }
-  int separate = 1;
+  /* Most directories already follow the order of the local headers. */
+  if (!ordered) {
+    qsort(order, count, sizeof *order, by_place);
+    for (size_t index = 1; index < count; index++) {
+      if (order[index - 1]->local_end > order[index]->local_offset) {
+        free(order);
+        return failure(archive, "duplicate names or overlapping entries");
+      }
+    }
+  }
   qsort(order, count, sizeof *order, by_name);
   for (size_t index = 1; index < count; index++) {
-    separate &= strcmp(order[index - 1]->name, order[index]->name) != 0;
+    if (!strcmp(order[index - 1]->name, order[index]->name)) {
+      free(order);
+      return failure(archive, "duplicate names or overlapping entries");
+    }
   }
-  qsort(order, count, sizeof *order, by_place);
-  for (size_t index = 1; index < count; index++) {
-    separate &= order[index - 1]->local_end <= order[index]->local_offset;
+  archive->names = order;
+  return 1;
+}
+
+size_t ziran_zip_find(const ZiranZipArchive *archive, const char *name) {
+  size_t first = 0, end = archive->names ? archive->count : 0;
+  while (first < end) {
+    size_t mid = first + (end - first) / 2;
+    const ZiranZipEntry *entry = archive->names[mid];
+    int cmp = strcmp(entry->name, name);
+    if (!cmp) {
+      return (size_t)(entry - archive->entries);
+    }
+    if (cmp < 0) {
+      first = mid + 1;
+    } else {
+      end = mid;
+    }
   }
-  free(order);
-  return separate || failure(archive, "duplicate names or overlapping entries");
+  return archive->count;
 }
 
 /* ROOM has ZIP_ROOM bytes for an archive that is not in memory. */
@@ -365,6 +398,7 @@ void ziran_zip_clear(ZiranZipArchive *archive) {
   for (size_t index = 0; index < archive->count; index++) {
     free(archive->entries[index].name);
   }
+  free(archive->names);
   free(archive->entries);
   memset(archive, 0, sizeof *archive);
 }

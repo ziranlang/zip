@@ -109,3 +109,20 @@ can be referenced by subsequent matches. Leave the bytes unchanged between
 callbacks. The decoder returns the unused suffix of the final input piece.
 A failed decode can still deliver a partial prefix, so check the return value
 before publishing output.
+
+### Archive names
+
+`ziran_zip_find` uses exact UTF-8 names and returns the original directory
+index, or the entry count if absent. It keeps the sorted pointers already
+used for duplicate detection until `ziran_zip_clear`. This costs one pointer
+per entry while the archive is open. The builder indexes central header
+offsets starting at 32 entries. It reuses ZIP's CRC-32 for bucket selection
+and checks the full name on every match. At the 65,535-entry limit the
+writer table occupies 512 KiB. Recompile C callers with the new headers
+because both archive and builder structs grew.
+
+We reviewed [libzip 1.11.4 name lookup](https://github.com/nih-at/libzip/blob/v1.11.4/lib/zip_name_locate.c)
+and its [BSD-3-Clause hash table](https://github.com/nih-at/libzip/blob/v1.11.4/lib/zip_hash.c).
+The C99 implementation here uses the existing directory buffers and sorted
+entry list. It requires no third-party code or host dependencies. Callers
+with format-specific case folding still apply their own comparison rules.

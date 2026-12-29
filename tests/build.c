@@ -70,7 +70,10 @@ static void compare(const unsigned char *bytes, size_t length) {
                                          ZIRAN_ZIP_ENTRY_LIMIT),
         "one of them opens");
   check(!strcmp(memory.error, source.error), "errors differ");
+  check(ziran_zip_find(&memory, "") == memory.count, "empty lookup");
   for (size_t at = 0; parsed && at < memory.count; at++) {
+    check(ziran_zip_find(&memory, memory.entries[at].name) == at, "memory lookup");
+    check(ziran_zip_find(&source, memory.entries[at].name) == at, "source lookup");
     unsigned char *left = ziran_zip_read(&memory, at);
     unsigned char *right = ziran_zip_read(&source, at);
     check(!left == !right && !strcmp(memory.error, source.error), "reads differ");
@@ -160,6 +163,34 @@ static void refusals(void) {
   }
 }
 
+/* Directory order is independent of local header order. A rearranged
+ * directory must still reject a local record inside another file. */
+static void reordered(void) {
+  ZiranZipBuild build = {0};
+  ZiranZipArchive archive = {0};
+  ziran_zip_add(&build, "a", "1", 1, 0);
+  ziran_zip_add(&build, "b", "2", 1, 0);
+  unsigned char first[47];
+  assert(build.directory_length == 2 * sizeof first);
+  memcpy(first, build.directory, sizeof first);
+  memcpy(build.directory, build.directory + sizeof first, sizeof first);
+  memcpy(build.directory + sizeof first, first, sizeof first);
+  size_t length;
+  unsigned char *made = ziran_zip_build(&build, &length);
+  assert(made && ziran_zip_parse(&archive, made, length));
+  assert(ziran_zip_find(&archive, "a") == 1 && ziran_zip_find(&archive, "b") == 0);
+  assert(ziran_zip_find(&archive, "A") == 2);
+  /* Increase the first stored entry by one byte into the next local header.
+   * Keep both advertised sizes equal in the local and central records. */
+  size_t central = length - 22 - sizeof first;
+  made[18] = made[22] = made[central + 20] = made[central + 24] = 2;
+  assert(!ziran_zip_parse(&archive, made, length));
+  assert(!strcmp(archive.error, "duplicate names or overlapping entries"));
+  assert(ziran_zip_find(&archive, "a") == archive.count);
+  ziran_zip_clear(&archive);
+  free(made);
+}
+
 /* More entries than an archive has by default. */
 static void many(void) {
   enum { COUNT = 3000 };
@@ -170,8 +201,15 @@ static void many(void) {
   char name[32];
   for (int at = 0; at < COUNT; at++) {
     snprintf(name, sizeof name, "folder/%d", at * 7919 % COUNT);
+    check(!ziran_zip_has(&build, name), "unexpected duplicate");
     ziran_zip_add(&build, name, name, strlen(name), 6);
+    check(ziran_zip_has(&build, name), "missing after add");
   }
+  for (int at = COUNT - 1; at >= 0; at--) {
+    snprintf(name, sizeof name, "folder/%d", at);
+    check(ziran_zip_has(&build, name), "missing after directory growth");
+  }
+  check(!ziran_zip_has(&build, "Folder/0"), "case folded");
   check(ziran_zip_finish(&build), "many");
   check(!ziran_zip_parse_source(&archive, read_store, &store, store.length, 1u << 28,
                                 COUNT - 1),
@@ -180,6 +218,12 @@ static void many(void) {
                                COUNT) &&
             archive.count == COUNT,
         archive.error);
+  for (size_t at = 0; at < COUNT; at++) {
+    snprintf(name, sizeof name, "folder/%zu", at * 7919 % COUNT);
+    check(ziran_zip_find(&archive, name) == at, "lost central directory order");
+  }
+  check(ziran_zip_find(&archive, "folder/") == COUNT, "false prefix match");
+  check(ziran_zip_find(&archive, "folder/3000") == COUNT, "false exact match");
   ziran_zip_clear(&archive);
   /* Twice the same name, and the same file under two names. */
   ziran_zip_add(&build, "a", "x", 1, 0);
@@ -312,6 +356,7 @@ int main(int count, char **args) {
     damage(made, length);
     pieces(count - 2, args + 2);
     refusals();
+    reordered();
     many();
   }
   if (ziran_zip_parse_limited(&archive, made, length, 21)) {

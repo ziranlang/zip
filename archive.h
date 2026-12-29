@@ -40,6 +40,8 @@ typedef struct {
      piece of an entry are ever loaded. */
   ZiranZipRead read;
   void *state;
+  /* Sorted pointers into entries. The public entry order stays unchanged. */
+  const ZiranZipEntry **names;
 } ZiranZipArchive;
 
 /* Initialize ARCHIVE to zero before the first parse. A failed parse can be
@@ -55,6 +57,8 @@ int ziran_zip_parse_limited(ZiranZipArchive *archive, const unsigned char *bytes
 int ziran_zip_parse_source(ZiranZipArchive *archive, ZiranZipRead read, void *state,
                            size_t length, uint32_t limit, uint32_t entries);
 void ziran_zip_clear(ZiranZipArchive *archive);
+/* Exact UTF-8 name lookup. Returns archive->count when absent. */
+size_t ziran_zip_find(const ZiranZipArchive *archive, const char *name);
 /* Whether an entry can have this name: relative, UTF-8, without "." or ".." parts. */
 int ziran_zip_valid_name(const unsigned char *name, size_t length);
 

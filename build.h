@@ -20,6 +20,8 @@ typedef struct {
   /* What ziran_zip_begin announced and ziran_zip_put has not brought yet. */
   size_t rest;
   uint32_t announced, crc;
+  /* Central header offsets plus one. The directory can move as it grows. */
+  uint32_t *names, name_capacity;
 } ZiranZipBuild;
 
 /* Adds a file. NAME is UTF-8 with "/" between folders. LEVEL 0 stores the bytes as they

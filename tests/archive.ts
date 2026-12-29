@@ -141,5 +141,28 @@ check(
 );
 check("no archive", !open(root, "photo.jpg").ready());
 check("no file", !open(root, "none.zip").ready());
+const indexed = create(root, "indexed.zip");
+for (let i = 0; i < 257; i++) {
+  indexed.writestr("résumé/" + ((i * 73) % 257), String(i));
+}
+indexed.close();
+const opened = open(root, "indexed.zip");
+const rows = opened.entries();
+for (let i = 0; i < rows.length; i++) {
+  const key = "résumé/" + ((i * 73) % 257);
+  check("entry order", rows[i].name === key);
+  check("indexed read", opened.readText(key) === String(i));
+}
+check("all entries", rows.length === 257);
+refused("case", "entry is absent", () => opened.readText("Résumé/0"));
+check("still open", opened.readText("résumé/0") === "0");
+opened.close();
+const duplicate = create(root, "duplicate.zip");
+for (let i = 0; i < 257; i++) {
+  duplicate.writestr("entry/" + i, "");
+}
+refused("duplicate after growth", "already has that entry", () =>
+  duplicate.writestr("entry/0", "")
+);
 folder.close();
 print("zip: archives in files");

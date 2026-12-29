@@ -74,6 +74,52 @@ static unsigned char *put_common(unsigned char *at, int deflated, uint32_t crc,
   return put16(at, (uint32_t)name);
 }
 
+static size_t central_name_length(const unsigned char *header) {
+  return (size_t)header[28] | (size_t)header[29] << 8;
+}
+
+/* Zero denotes an unused slot. Always compare the name itself on a hit. */
+static uint32_t name_slot(const ZiranZipBuild *build, const unsigned char *name,
+                          size_t length) {
+  uint32_t mask = build->name_capacity - 1;
+  uint32_t slot = ziran_zip_crc32(0, name, length) & mask;
+  while (build->names[slot]) {
+    const unsigned char *header = build->directory + (build->names[slot] - 1);
+    if (central_name_length(header) == length && !memcmp(header + 46, name, length)) {
+      break;
+    }
+    slot = (slot + 1) & mask;
+  }
+  return slot;
+}
+
+/* Small directories need no index. Rebuild at half capacity, using only
+ * offsets into the directory that the writer already keeps until finish. */
+static void index_entry(ZiranZipBuild *build, size_t offset) {
+  if (build->count < 32) {
+    return;
+  }
+  if (build->count * 2 > build->name_capacity) {
+    uint32_t capacity = build->name_capacity ? build->name_capacity * 2 : 128;
+    uint32_t *names = calloc(capacity, sizeof *names);
+    if (!names) {
+      build->failed = 1;
+      return;
+    }
+    free(build->names);
+    build->names = names;
+    build->name_capacity = capacity;
+    offset = 0;
+  }
+  while (offset < build->directory_length) {
+    const unsigned char *header = build->directory + offset;
+    size_t length = central_name_length(header);
+    uint32_t slot = name_slot(build, header + 46, length);
+    build->names[slot] = (uint32_t)offset + 1;
+    offset += 46 + length;
+  }
+}
+
 /* Writes the local header of an entry and remembers the central one. */
 static void add_entry(ZiranZipBuild *build, const char *name, int deflated,
                       uint32_t crc, size_t packed, size_t length) {
@@ -88,6 +134,7 @@ static void add_entry(ZiranZipBuild *build, const char *name, int deflated,
   }
   emit(build, local, sizeof local);
   emit(build, name, name_length);
+  size_t directory_offset = build->directory_length;
   unsigned char *central = room_for(build, &build->directory, &build->directory_length,
                                     &build->directory_room, 46 + name_length);
   if (!central) {
@@ -100,6 +147,7 @@ static void add_entry(ZiranZipBuild *build, const char *name, int deflated,
   central = put32(central + 12, offset);
   memcpy(central, name, name_length);
   build->count++;
+  index_entry(build, directory_offset);
 }
 
 void ziran_zip_add(ZiranZipBuild *build, const char *name, const void *bytes,
@@ -129,9 +177,13 @@ void ziran_zip_add(ZiranZipBuild *build, const char *name, const void *bytes,
 
 int ziran_zip_has(const ZiranZipBuild *build, const char *name) {
   size_t length = strlen(name);
+  if (build->names) {
+    uint32_t slot = name_slot(build, (const unsigned char *)name, length);
+    return build->names[slot] != 0;
+  }
   const unsigned char *at = build->directory;
   for (uint32_t entry = 0; entry < build->count; entry++) {
-    size_t size = (size_t)at[28] | (size_t)at[29] << 8;
+    size_t size = central_name_length(at);
     if (size == length && !memcmp(at + 46, name, length)) {
       return 1;
     }
@@ -206,5 +258,6 @@ unsigned char *ziran_zip_build(ZiranZipBuild *build, size_t *length) {
 void ziran_zip_abandon(ZiranZipBuild *build) {
   free(build->bytes);
   free(build->directory);
+  free(build->names);
   memset(build, 0, sizeof *build);
 }
