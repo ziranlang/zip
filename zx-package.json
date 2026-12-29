@@ -6,7 +6,7 @@
   "dependencies": {
     "ziran/bytes": "c4f58ca2c8ae17dc8f2f0b802d8868a25685c79c",
     "ziran/crypto": "58897e6a95d7dbe372ddc97b9a02170c311575b6",
-    "ziran/files": "4cbc2200806e6418b0942bed1804d51cbcb1f5a5",
+    "ziran/files": "fb2f0fa049125112574df4c9fce8c3c3da241f9e",
     "ziran/text": "22cd27196261afe2d3bc5515da2979d1e23b197e"
   },
   "entries": {
