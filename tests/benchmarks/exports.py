@@ -62,8 +62,10 @@ with tempfile.TemporaryDirectory() as tmp:
     for tool in tools:
         objects = []
         for unit in units:
-            source = (subprocess.check_output(['git', 'show', 'af784f6:' + unit.name], cwd=ROOT)
+            source = (subprocess.check_output(['git', 'show', '683b9dd:' + unit.name], cwd=ROOT)
                       if tool == tools[0] else unit.read_bytes())
+            if unit.name == 'codecs.c':
+                source += b'\nsize_t encoder_bytes(void) { return sizeof(ZcDeflate); }\n'
             objects.append(folder / (unit.name + '.o'))
             subprocess.run([*flags, '-I', ROOT, '-x', 'c', '-c', '-', '-o', objects[-1]],
                            input=source, check=True)
@@ -72,9 +74,11 @@ with tempfile.TemporaryDirectory() as tmp:
     for rows in (400, 4000, 0):
         path = folder / (f'orders-{rows}.xlsx' if rows else 'gradient.png')
         times = {tool: [] for tool in tools}
+        memory = {tool: [] for tool in tools}
         reference = None
-        for tool in (*tools, *reversed(tools)) * 2:
+        for tool in (*tools, *reversed(tools)) * 6:
             lines = subprocess.check_output([tool, str(rows), path], text=True).splitlines()
+            memory[tool].append(tuple(map(int, lines.pop().split())))
             assert len(lines) == 7
             times[tool].extend(tuple(map(float, line.split())) for line in lines)
             if reference is None:
@@ -82,4 +86,5 @@ with tempfile.TemporaryDirectory() as tmp:
             assert path.read_bytes() == reference
         verify(path, rows)
         for tool, samples in times.items():
-            print(tool.name, 'total compress crc (us)', *map(median, zip(*samples)))
+            print(tool.name, 'total compress crc (us)', *map(median, zip(*samples)),
+                  'encoder bytes, peak RSS KiB', *map(median, zip(*memory[tool])))

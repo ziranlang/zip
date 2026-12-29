@@ -136,6 +136,17 @@ int main(int count, char **args) {
       compare(names[kind], bytes + size * 9, size);
     }
   }
+  /* Equal three-byte hashes with different prefixes. Change the last
+   * matching byte at every distance within an eight-byte comparison. */
+  for (unsigned i = 0; i < 2048; i++) {
+    uint8_t *record = bytes + 48 * i;
+    record[0] = (uint8_t)(i << 5);
+    record[1] = (uint8_t)(i & 7);
+    record[2] = (uint8_t)((i & 7) << 5);
+    memset(record + 3, 'a', 45);
+    record[3 + (i / 8) % 45] = 'b';
+  }
+  compare("hash collisions and short tails", bytes, 48 * 2048);
   for (int i = 1; i < count; i++) {
     FILE *file = fopen(args[i], "rb");
     if (!file) {

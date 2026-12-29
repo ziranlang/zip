@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-- Compress ZIP files faster with shorter DEFLATE searches and eight-byte CRC-32 updates.
+- Compress ZIP files faster with faster DEFLATE matching and eight-byte CRC-32 updates.
 
 - C programs can read and write bzip2, XZ, legacy LZMA and raw LZMA streams.
 

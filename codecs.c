@@ -441,11 +441,11 @@ static void zc_fill(ZcDeflate *z) {
 }
 
 /* Add the three bytes at AT and return the previous position with their hash. */
-static size_t zc_insert(ZcDeflate *z) {
-  const uint8_t *p = z->p + z->at;
+static size_t zc_insert(ZcDeflate *z, size_t at) {
+  const uint8_t *p = z->p + at;
   unsigned hash = (p[0] << 10 ^ p[1] << 5 ^ p[2]) & (ZC_WINDOW - 1);
-  size_t found = z->previous[z->at & (ZC_WINDOW - 1)] = z->head[hash];
-  z->head[hash] = z->at;
+  size_t found = z->previous[at & (ZC_WINDOW - 1)] = z->head[hash];
+  z->head[hash] = at;
   return found;
 }
 
@@ -464,12 +464,21 @@ static size_t zc_longest_match(ZcDeflate *z, size_t candidate, size_t best) {
   }
   do {
     const uint8_t *match = z->p + candidate;
-    if (!memcmp(match + best - 1, scan + best - 1, 2) && !memcmp(match, scan, 2)) {
-      size_t length = 2;
+    /* The three-byte hash retains every bit of the last byte. Once the
+     * first two match, a three-byte match is certain. */
+    if ((best == 2 || !memcmp(match + best - 1, scan + best - 1, 2)) &&
+        !memcmp(match, scan, 2)) {
+      size_t length = 3;
       while (length + 8 <= most && !memcmp(match + length, scan + length, 8)) {
         length += 8;
       }
-      while (length < most && match[length] == scan[length]) {
+      if (length + 4 <= most && !memcmp(match + length, scan + length, 4)) {
+        length += 4;
+      }
+      if (length + 2 <= most && !memcmp(match + length, scan + length, 2)) {
+        length += 2;
+      }
+      if (length < most && match[length] == scan[length]) {
         length++;
       }
       if (length > best) {
@@ -487,11 +496,13 @@ static size_t zc_longest_match(ZcDeflate *z, size_t candidate, size_t best) {
 
 static void zc_deflate_fast(ZcDeflate *z, size_t longest) {
   for (;;) {
-    zc_fill(z);
+    if (z->filled - z->at < ZC_LOOKAHEAD) {
+      zc_fill(z);
+    }
     if (z->at == z->filled) {
       return;
     }
-    size_t found = z->filled - z->at >= 3 ? zc_insert(z) : 0, length = 0;
+    size_t found = z->filled - z->at >= 3 ? zc_insert(z, z->at) : 0, length = 0;
     if (found && zc_reachable(z, found)) {
       length = zc_longest_match(z, found, 2);
     }
@@ -500,8 +511,8 @@ static void zc_deflate_fast(ZcDeflate *z, size_t longest) {
       full = zc_record(z, length - 3, z->at - z->start);
       size_t end = z->at + length;
       if (length <= longest && z->filled - end >= 3) {
-        while (++z->at < end) {
-          zc_insert(z);
+        for (size_t at = z->at + 1; at < end; at++) {
+          zc_insert(z, at);
         }
       }
       z->at = end;
@@ -519,11 +530,13 @@ static void zc_deflate_lazy(ZcDeflate *z, size_t lazy) {
   size_t length = 2;
   int waiting = 0;
   for (;;) {
-    zc_fill(z);
+    if (z->filled - z->at < ZC_LOOKAHEAD) {
+      zc_fill(z);
+    }
     if (z->at == z->filled) {
       break;
     }
-    size_t found = z->filled - z->at >= 3 ? zc_insert(z) : 0;
+    size_t found = z->filled - z->at >= 3 ? zc_insert(z, z->at) : 0;
     size_t before = length, start = z->start;
     length = 2;
     if (found && before < lazy && zc_reachable(z, found)) {
@@ -536,8 +549,8 @@ static void zc_deflate_lazy(ZcDeflate *z, size_t lazy) {
       size_t last = z->filled - 3, end = z->at + before - 1;
       int full = zc_record(z, before - 3, z->at - 1 - start);
       size_t stop = end <= last ? end : last + 1;
-      while (++z->at < stop) {
-        zc_insert(z);
+      for (size_t at = z->at + 1; at < stop; at++) {
+        zc_insert(z, at);
       }
       z->at = end;
       waiting = 0;

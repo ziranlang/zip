@@ -6,6 +6,23 @@
 #include <assert.h>
 #include <time.h>
 
+size_t encoder_bytes(void);
+
+/* Linux VmHWM starts at exec, excluding the Python parent's resident memory. */
+static size_t peak_kib(void) {
+  FILE *status = fopen("/proc/self/status", "r");
+  assert(status);
+  char line[256];
+  size_t peak = 0;
+  while (fgets(line, sizeof line, status)) {
+    if (sscanf(line, "VmHWM: %zu kB", &peak) == 1) {
+      break;
+    }
+  }
+  assert(!fclose(status) && peak);
+  return peak;
+}
+
 static clock_t encoding, checksums;
 uint8_t *__real_zc_compress(ZcFormat, const uint8_t *, size_t, int, size_t *);
 uint32_t __real_ziran_zip_crc32(uint32_t, const uint8_t *, size_t);
@@ -79,6 +96,7 @@ int main(int argc, char **argv) {
   }
   FILE *file = fopen(argv[2], "wb");
   assert(file && fwrite(reference, 1, size, file) == size && !fclose(file));
+  printf("%zu %zu\n", encoder_bytes(), peak_kib());
   free(reference);
   if (book) {
     workbook_free(book);
