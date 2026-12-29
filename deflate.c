@@ -272,7 +272,8 @@ static int codes(Inflate *stream, const Huffman *literal, const Huffman *distanc
     zc_quick_table(distances, ZC_QUICK_DISTANCE, distance);
   }
   for (;;) {
-    if (!stream->ring && zc_quick_codes(stream, literal, distance, literals, distances)) {
+    if (!stream->ring &&
+        zc_quick_codes(stream, literal, distance, literals, distances)) {
       return 1;
     }
     int value = symbol(stream, literal);
@@ -529,23 +530,63 @@ ZIRAN_ZIP_API int ziran_zip_inflate(const unsigned char *input, size_t length,
   return ziran_zip_inflate_member(input, length, expected, chunk, state, NULL);
 }
 
+/* CRC-32 is linear over XOR. Expand the contributions of the eight single
+ * bits into each 256-entry table at compile time, without mutable startup state.
+ * Row n advances each bit by 8*(n+1) reflected steps with polynomial 0xedb88320. */
+#define CRC_BITS_1(x, a) (x), (x) ^ a
+#define CRC_BITS_2(x, a, b) CRC_BITS_1(x, a), CRC_BITS_1((x) ^ b, a)
+#define CRC_BITS_3(x, a, b, c) CRC_BITS_2(x, a, b), CRC_BITS_2((x) ^ c, a, b)
+#define CRC_BITS_4(x, a, b, c, d) CRC_BITS_3(x, a, b, c), CRC_BITS_3((x) ^ d, a, b, c)
+#define CRC_BITS_5(x, a, b, c, d, e)                                                   \
+  CRC_BITS_4(x, a, b, c, d), CRC_BITS_4((x) ^ e, a, b, c, d)
+#define CRC_BITS_6(x, a, b, c, d, e, f)                                                \
+  CRC_BITS_5(x, a, b, c, d, e), CRC_BITS_5((x) ^ f, a, b, c, d, e)
+#define CRC_BITS_7(x, a, b, c, d, e, f, g)                                             \
+  CRC_BITS_6(x, a, b, c, d, e, f), CRC_BITS_6((x) ^ g, a, b, c, d, e, f)
+#define CRC_BITS_8(x, a, b, c, d, e, f, g, h)                                          \
+  CRC_BITS_7(x, a, b, c, d, e, f, g), CRC_BITS_7((x) ^ h, a, b, c, d, e, f, g)
+static const uint32_t crc_slice[8][256] = {
+    {CRC_BITS_8(0, 0x77073096u, 0xee0e612cu, 0x076dc419u, 0x0edb8832u, 0x1db71064u,
+                0x3b6e20c8u, 0x76dc4190u, 0xedb88320u)},
+    {CRC_BITS_8(0, 0x191b3141u, 0x32366282u, 0x646cc504u, 0xc8d98a08u, 0x4ac21251u,
+                0x958424a2u, 0xf0794f05u, 0x3b83984bu)},
+    {CRC_BITS_8(0, 0x01c26a37u, 0x0384d46eu, 0x0709a8dcu, 0x0e1351b8u, 0x1c26a370u,
+                0x384d46e0u, 0x709a8dc0u, 0xe1351b80u)},
+    {CRC_BITS_8(0, 0xb8bc6765u, 0xaa09c88bu, 0x8f629757u, 0xc5b428efu, 0x5019579fu,
+                0xa032af3eu, 0x9b14583du, 0xed59b63bu)},
+    {CRC_BITS_8(0, 0x3d6029b0u, 0x7ac05360u, 0xf580a6c0u, 0x30704bc1u, 0x60e09782u,
+                0xc1c12f04u, 0x58f35849u, 0xb1e6b092u)},
+    {CRC_BITS_8(0, 0xcb5cd3a5u, 0x4dc8a10bu, 0x9b914216u, 0xec53826du, 0x03d6029bu,
+                0x07ac0536u, 0x0f580a6cu, 0x1eb014d8u)},
+    {CRC_BITS_8(0, 0xa6770bb4u, 0x979f1129u, 0xf44f2413u, 0x33ef4e67u, 0x67de9cceu,
+                0xcfbd399cu, 0x440b7579u, 0x8816eaf2u)},
+    {CRC_BITS_8(0, 0xccaa009eu, 0x4225077du, 0x844a0efau, 0xd3e51bb5u, 0x7cbb312bu,
+                0xf9766256u, 0x299dc2edu, 0x533b85dau)},
+};
+#undef CRC_BITS_1
+#undef CRC_BITS_2
+#undef CRC_BITS_3
+#undef CRC_BITS_4
+#undef CRC_BITS_5
+#undef CRC_BITS_6
+#undef CRC_BITS_7
+#undef CRC_BITS_8
+
 ZIRAN_ZIP_API uint32_t ziran_zip_crc32(uint32_t crc, const unsigned char *bytes,
                                        size_t length) {
-  static uint32_t table[256];
-  static int initialized;
-  if (!initialized) {
-    for (unsigned at = 0; at < 256; at++) {
-      uint32_t value = at;
-      for (unsigned bit = 0; bit < 8; bit++) {
-        value = (value >> 1) ^ ((value & 1) ? 0xedb88320u : 0);
-      }
-      table[at] = value;
-    }
-    initialized = 1;
-  }
   crc = ~crc;
-  for (size_t at = 0; at < length; at++) {
-    crc = table[(crc ^ bytes[at]) & 255] ^ (crc >> 8);
+  while (length >= 8) {
+    crc ^= (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 | (uint32_t)bytes[2] << 16 |
+           (uint32_t)bytes[3] << 24;
+    crc = crc_slice[7][crc & 255] ^ crc_slice[6][(crc >> 8) & 255] ^
+          crc_slice[5][(crc >> 16) & 255] ^ crc_slice[4][crc >> 24] ^
+          crc_slice[3][bytes[4]] ^ crc_slice[2][bytes[5]] ^ crc_slice[1][bytes[6]] ^
+          crc_slice[0][bytes[7]];
+    bytes += 8;
+    length -= 8;
+  }
+  while (length--) {
+    crc = crc_slice[0][(crc ^ *bytes++) & 255] ^ (crc >> 8);
   }
   return ~crc;
 }

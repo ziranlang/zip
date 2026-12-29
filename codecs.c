@@ -94,25 +94,45 @@ typedef struct {
 } ZcDeflate;
 
 static unsigned zc_length_code(unsigned length, unsigned *base, unsigned *extra) {
-  static const uint16_t starts[] = {3,  4,  5,  6,   7,   8,   9,   10,  11, 13,
-                                    15, 17, 19, 23,  27,  31,  35,  43,  51, 59,
-                                    67, 83, 99, 115, 131, 163, 195, 227, 258};
-  unsigned code = 0;
-  while (code < 28 && length >= starts[code + 1]) {
-    code++;
+  /* RFC 1951 section 3.2.5 groups four length codes at each extra-bit
+   * width. Length 258 has its own code rather than using the end of 284. */
+  unsigned offset = length - 3;
+  if (offset < 8 || length == 258) {
+    *base = length;
+    *extra = 0;
+    return length == 258 ? 285 : 257 + offset;
   }
-  *base = starts[code];
-  *extra = code >= 8 && code < 28 ? code / 4 - 1 : 0;
-  return code + 257;
+  unsigned bits = offset < 16    ? 1
+                  : offset < 32  ? 2
+                  : offset < 64  ? 3
+                  : offset < 128 ? 4
+                                 : 5;
+  *extra = bits;
+  *base = 3 + ((offset >> bits) << bits);
+  return 257 + (offset >> bits) + 4 * bits;
 }
 
-/* DISTANCE starts at zero here. */
+/* Distance codes have two entries per extra-bit width. */
 static unsigned zc_distance_code(unsigned distance, unsigned *extra) {
-  *extra = 0;
-  while ((distance >> *extra) >= 4) {
-    ++*extra;
+  unsigned bits = 0;
+  if (distance >= 512) {
+    distance >>= 8;
+    bits += 8;
   }
-  return (distance >> *extra) + *extra * 2;
+  if (distance >= 32) {
+    distance >>= 4;
+    bits += 4;
+  }
+  if (distance >= 8) {
+    distance >>= 2;
+    bits += 2;
+  }
+  if (distance >= 4) {
+    distance >>= 1;
+    bits++;
+  }
+  *extra = bits;
+  return distance + 2 * bits;
 }
 
 static unsigned zc_fixed_length(unsigned symbol) {
@@ -444,8 +464,7 @@ static size_t zc_longest_match(ZcDeflate *z, size_t candidate, size_t best) {
   }
   do {
     const uint8_t *match = z->p + candidate;
-    if (match[best] == scan[best] && match[best - 1] == scan[best - 1] &&
-        match[0] == scan[0] && match[1] == scan[1]) {
+    if (!memcmp(match + best - 1, scan + best - 1, 2) && !memcmp(match, scan, 2)) {
       size_t length = 2;
       while (length + 8 <= most && !memcmp(match + length, scan + length, 8)) {
         length += 8;
@@ -516,11 +535,11 @@ static void zc_deflate_lazy(ZcDeflate *z, size_t lazy) {
     if (before >= 3 && length <= before) {
       size_t last = z->filled - 3, end = z->at + before - 1;
       int full = zc_record(z, before - 3, z->at - 1 - start);
-      while (++z->at < end) {
-        if (z->at <= last) {
-          zc_insert(z);
-        }
+      size_t stop = end <= last ? end : last + 1;
+      while (++z->at < stop) {
+        zc_insert(z);
       }
+      z->at = end;
       waiting = 0;
       length = 2;
       if (full) {

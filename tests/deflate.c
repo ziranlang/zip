@@ -1,5 +1,6 @@
 /* Compare one stream with the host's zlib at every level. */
 #include "../codecs.h"
+#include "../deflate.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,6 +66,21 @@ int main(int count, char **args) {
   enum { MOST = 400000 };
 
   uint8_t *bytes = malloc(MOST);
+  /* Check incremental CRCs across all alignments and every short tail. */
+  for (unsigned i = 0; i < 4096; i++) {
+    bytes[i] = (uint8_t)(i * 79 + i / 13);
+  }
+  for (unsigned offset = 0; offset < 8; offset++) {
+    for (unsigned n = 0; n < 512; n++) {
+      uint32_t seed = 0x9e3779b9u * n;
+      const uint8_t *p = bytes + offset;
+      uint32_t crc = ziran_zip_crc32(seed, p, n / 3);
+      if (ziran_zip_crc32(crc, p + n / 3, n - n / 3) != crc32(seed, p, n)) {
+        puts("incremental CRC differs from zlib");
+        return 1;
+      }
+    }
+  }
   const size_t sizes[] = {0,     1,     2,     3,      4,     5,     257,
                           258,   259,   262,   16382,  16383, 16384, 32505,
                           32506, 32507, 32768, 65273,  65274, 65275, 65535,

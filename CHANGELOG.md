@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Compress ZIP files faster with shorter DEFLATE searches and eight-byte CRC-32 updates.
+
 - C programs can read and write bzip2, XZ, legacy LZMA and raw LZMA streams.
 
 - Decode DEFLATE with lookup tables and add `zc_inflate_zlib_to`, which hands over one large zlib stream in pieces.
