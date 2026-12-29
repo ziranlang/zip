@@ -4,9 +4,9 @@
   "license": "BSD-3-Clause AND Zlib AND bzip2-1.0.6",
   "description": "Read and write ZIP archives and work with gzip, bzip2, XZ, LZMA and Zstandard streams.",
   "dependencies": {
-    "ziran/bytes": "7a3423e316514cb7ac2054669ee8fb746e7f5972",
-    "ziran/crypto": "41751ccc63b9787a0ab45723c89f7ffde3a16e8c",
-    "ziran/files": "0d491c8bf26db34df35a87f448c2a125e52d99d9",
+    "ziran/bytes": "e595aefbad501c9e89b75a71a11a1c70a6c44ef6",
+    "ziran/crypto": "a5d652406b4d6e829d4b04a9f6bab1c1027b9add",
+    "ziran/files": "9d9426c9543eba0e5bf4c0f447a7e399cd276dd5",
     "ziran/text": "e5c77a173a5a6c02bd9ef217f4b972cad3242f13"
   },
   "entries": {
