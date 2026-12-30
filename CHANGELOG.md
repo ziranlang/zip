@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- `uncompress` in C programs reads all valid streams again. Some streams of more than 32 KiB were refused.
+
 - Stream Zstandard frames from C99, including frame sizes and checksum validation.
 
 - Speed up adding and finding files in large ZIP archives while preserving directory order.

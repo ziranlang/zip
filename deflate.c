@@ -141,7 +141,8 @@ static int output(Inflate *stream, unsigned char byte) {
 }
 
 /* Stored bytes still belong to the history of subsequent compressed blocks.
- * The internal output chunks divide the history window exactly. */
+ * An output chunk that began with bytes of the caller can span the end of the
+ * history, so a copy ends there too. */
 static int stored_bytes(Inflate *stream, size_t remaining) {
   unsigned char *out = stream->ring ? stream->ring : stream->output;
   size_t capacity = stream->ring ? stream->capacity : sizeof stream->output;
@@ -161,10 +162,14 @@ static int stored_bytes(Inflate *stream, size_t remaining) {
     if (count > capacity - stream->used) {
       count = capacity - stream->used;
     }
+    size_t cursor = stream->produced & 32767;
+    if (!stream->ring && count > sizeof stream->window - cursor) {
+      count = sizeof stream->window - cursor;
+    }
     const unsigned char *input = stream->input + stream->offset;
     memcpy(out + stream->used, input, count);
     if (!stream->ring) {
-      memcpy(stream->window + (stream->produced & 32767), input, count);
+      memcpy(stream->window + cursor, input, count);
     }
     stream->offset += count;
     stream->produced += count;
@@ -322,6 +327,11 @@ static int zc_quick_codes(Inflate *stream, const Codebook *literal,
   unsigned char *window = stream->ring ? stream->ring : stream->window;
   size_t capacity = stream->ring ? stream->capacity : sizeof stream->window;
   size_t limit = stream->ring ? capacity : sizeof stream->output;
+  /* Stop before the end of the history, wherever the output chunk ends. */
+  size_t left = capacity - (produced & (capacity - 1));
+  if (!stream->ring && left < limit - used) {
+    limit = used + left;
+  }
   uint64_t hold = stream->bits;
   unsigned count = stream->count;
   int ended = 0;
@@ -384,8 +394,8 @@ static int zc_quick_codes(Inflate *stream, const Codebook *literal,
     produced += length;
     used += length;
   }
-  /* No output chunk spans the end of the history. Copy its decoded span
-   * once, keeping the caller's output separate from subsequent matches. */
+  /* The decoded span is in one piece. Copy it once, keeping the caller's output
+   * separate from subsequent matches. */
   if (!stream->ring && used != stream->used) {
     memcpy(stream->output + stream->used, window + (stream->produced & 32767),
            used - stream->used);
@@ -446,11 +456,14 @@ static int codes(Inflate *stream, const Codebook *literal, const Codebook *dista
     }
     size_t space = stream->ring ? stream->capacity - stream->used
                                 : sizeof stream->output - stream->used;
+    size_t cursor = stream->produced & 32767;
+    if (!stream->ring && space > sizeof stream->window - cursor) {
+      space = sizeof stream->window - cursor;
+    }
     if (length < space || (stream->ring && length == space)) {
       if (stream->ring) {
         window_match(stream->ring, stream->capacity, stream->used, back, length);
       } else {
-        size_t cursor = stream->produced & 32767;
         window_match(stream->window, sizeof stream->window, cursor, back, length);
         memcpy(stream->output + stream->used, stream->window + cursor, length);
       }
