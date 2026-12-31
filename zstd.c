@@ -170,6 +170,10 @@ typedef struct {
   uint8_t data[ZS_BLOCK], pending[ZS_BLOCK + 32];
   unsigned used, start, end, active, final, level;
   uint64_t pledge, total;
+  /* Optional caller-owned ZS_BLOCK byte ring for matching across flushes.
+   * Set before starting a frame and retain until the frame is finished. */
+  uint8_t *history;
+  unsigned head;
   unsigned hash[32768];
   ZsSeq seq[16384];
   ZsTable ll, ml, of;
@@ -198,24 +202,43 @@ static unsigned zs_code(const unsigned *base, unsigned x) {
 static unsigned zs_pack(ZsEncoder *c, uint8_t *out) {
   unsigned n = c->used, anchor = 0, i = 0, count = 0, lits = 0;
   uint8_t *p = c->data;
-  memset(c->hash, 0, sizeof(c->hash));
+  if (!c->history) {
+    memset(c->hash, 0, sizeof(c->hash));
+  }
   while (i + 4 <= n && count < 16384) {
     unsigned h =
         ((unsigned)zs_le(p + i, 4) * 2654435761u) >> (20 - zs_min(c->level, 3));
     unsigned prev = c->hash[h];
-    c->hash[h] = i + 1;
-    if (!prev || memcmp(p + prev - 1, p + i, 4)) {
+    /* Slots store a ring index plus one. An old slot after wraparound is
+     * only a candidate: compare every byte before emitting a reference. */
+    unsigned pos = (c->head + i) % ZS_BLOCK;
+    c->hash[h] = pos + 1;
+    if (!prev) {
       i++;
       continue;
     }
-    unsigned len = 4;
-    while (i + len < n && p[prev - 1 + len] == p[i + len]) {
-      len++;
+    unsigned distance = (pos + ZS_BLOCK - prev) % ZS_BLOCK + 1;
+    unsigned len = 0;
+    if (distance > i) {
+      unsigned back = distance - i;
+      while (len < back && i + len < n &&
+             c->history[(prev - 1 + len) % ZS_BLOCK] == p[i + len]) {
+        len++;
+      }
+    }
+    if (i + len >= distance) {
+      while (i + len < n && p[i + len - distance] == p[i + len]) {
+        len++;
+      }
+    }
+    if (len < 4) {
+      i++;
+      continue;
     }
     ZsSeq *s = &c->seq[count++];
     s->lit = i - anchor;
     s->len = len;
-    s->dist = i - prev + 4;
+    s->dist = distance + 3;
     memcpy(out + 3 + lits, p + anchor, s->lit);
     lits += s->lit;
     i += len;
@@ -283,6 +306,10 @@ static size_t zs_encode(ZsEncoder *c, ZsOut *out, ZsIn *in, int mode) {
     return ZS_ERROR;
   }
   if (!c->active) {
+    c->head = 0;
+    if (c->history) {
+      memset(c->hash, 0, sizeof(c->hash));
+    }
     if (mode == 2) {
       c->pledge = in->size - in->pos;
     }
@@ -336,6 +363,12 @@ static size_t zs_encode(ZsEncoder *c, ZsOut *out, ZsIn *in, int mode) {
       memcpy(c->pending + 3, c->data, size);
     }
     zs_put(c->pending, (size << 3) | (packed ? 4 : 0) | c->final, 3);
+    if (c->history && !c->final) {
+      unsigned first = zs_min(c->used, ZS_BLOCK - c->head);
+      memcpy(c->history + c->head, c->data, first);
+      memcpy(c->history, c->data + first, c->used - first);
+      c->head = (c->head + c->used) % ZS_BLOCK;
+    }
     c->end = 3 + size;
     c->used = 0;
   }
@@ -629,6 +662,8 @@ typedef struct {
 typedef struct {
   uint8_t input[ZS_BLOCK], lit[ZS_BLOCK], data[ZS_BLOCK];
   uint8_t *window;
+  /* Zero selects the normal 128 MiB ceiling. Check before allocating. */
+  unsigned window_limit;
   unsigned capacity, head, history, rep1, rep2, rep3, stage, have, need, block, last,
       type, used, pos, checksum;
   uint64_t expected, total;
@@ -806,7 +841,7 @@ static int zs_begin(ZsDecoder *d) {
     cap = 1ULL << (10 + (wd >> 3));
     cap += (cap >> 3) * (wd & 7);
   }
-  if (cap > 134217728) {
+  if (cap > 134217728 || (d->window_limit && cap > d->window_limit)) {
     return 0;
   }
   if (cap != d->capacity) {

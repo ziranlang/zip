@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Retain Zstandard matches across flushes and limit decoder windows before allocation.
+
 - Process isolated bzip2 literals without starting a separate run for each byte.
 
 - `uncompress` in C programs reads all valid streams again. Some streams of more than 32 KiB were refused.

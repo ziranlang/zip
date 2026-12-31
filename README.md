@@ -26,7 +26,13 @@ EOF still needs input or output space. Check for errors before publishing
 output because the optional checksum follows the last block.
 
 `zstd.c` implements [RFC 8878](https://www.rfc-editor.org/rfc/rfc8878)
-with a block-local LZ match finder and predefined FSE tables for encoding.
+with an LZ match finder and predefined FSE tables for encoding.
+By default matches stay within a block. For persistent streams, set
+`ZsEncoder.history` to a caller-owned `ZS_BLOCK` byte buffer before encoding.
+Flushes retain up to 128 KiB of matches. A new frame clears the match index.
+Set `ZsDecoder.window_limit` in bytes to reject larger windows before allocation.
+Zero keeps the default ceiling. `tests/zstd-interop.c` exercises both settings
+against libzstd, including partial writes and independent frame resets.
 Levels 1–3 increase the hash table range. Higher levels use the same search
 as level 3. The decoder supports raw, RLE and compressed blocks, Huffman
 literals, repeat tables, skippable frames and windows through 128 MiB.
