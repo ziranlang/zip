@@ -886,48 +886,95 @@ static int append(void *context, const uint8_t *bytes, size_t size) {
   return 1;
 }
 
+static ZcStatus gzip_header(const uint8_t **input, const uint8_t *end) {
+  const uint8_t *p = *input;
+  if ((end - p >= 2 && (p[0] != 31 || p[1] != 139)) ||
+      (end - p >= 4 && (p[2] != 8 || (p[3] & 224)))) {
+    return ZC_INVALID;
+  }
+  if (end - p < 10) {
+    return ZC_TRUNCATED;
+  }
+  unsigned flags = p[3];
+  const uint8_t *header = p;
+  p += 10;
+  if (flags & 4) {
+    if (end - p < 2) {
+      return ZC_TRUNCATED;
+    }
+    unsigned len = p[0] | p[1] << 8;
+    p += 2;
+    if ((size_t)(end - p) < len) {
+      return ZC_TRUNCATED;
+    }
+    p += len;
+  }
+  for (unsigned bit = 8; bit <= 16; bit *= 2) {
+    if (flags & bit) {
+      const uint8_t *term = memchr(p, 0, end - p);
+      if (!term) {
+        return ZC_TRUNCATED;
+      }
+      p = term + 1;
+    }
+  }
+  if (flags & 2) {
+    if (end - p < 2) {
+      return ZC_TRUNCATED;
+    }
+    if ((ziran_zip_crc32(0, header, p - header) & 65535) !=
+        (unsigned)(p[0] | p[1] << 8)) {
+      return ZC_INVALID;
+    }
+    p += 2;
+  }
+  *input = p;
+  return ZC_OK;
+}
+
+ZIRAN_ZIP_API ZcStatus zc_gzip_open(ZcGzipReader *reader, const uint8_t *input,
+                                    size_t length) {
+  memset(reader, 0, sizeof *reader);
+  const uint8_t *end = input + length;
+  ZcStatus status = gzip_header(&input, end);
+  if (status != ZC_OK) {
+    return status;
+  }
+  reader->data = input;
+  reader->size = (size_t)(end - input);
+  reader->raw = ziran_zip_reader(input, reader->size);
+  return reader->raw ? ZC_OK : ZC_MEMORY;
+}
+
+ZIRAN_ZIP_API int zc_gzip_next(ZcGzipReader *reader, const uint8_t **data,
+                               size_t *length) {
+  size_t consumed;
+  int status = ziran_zip_next(reader->raw, data, length, &consumed);
+  if (status > 0) {
+    reader->crc = ziran_zip_crc32(reader->crc, *data, *length);
+    reader->produced += (uint32_t)*length;
+    return 1;
+  }
+  if (status < 0 || reader->size - consumed < 8) {
+    return -1;
+  }
+  const uint8_t *trailer = reader->data + consumed;
+  return read32(trailer) == reader->crc && read32(trailer + 4) == reader->produced ? 0
+                                                                                   : -1;
+}
+
+ZIRAN_ZIP_API void zc_gzip_close(ZcGzipReader *reader) {
+  free(reader->raw);
+  reader->raw = NULL;
+}
+
 static ZcStatus gzip_members(Output *out, const uint8_t *p, const uint8_t *end,
                              ZcGzipMember *member) {
   do {
-    if ((end - p >= 2 && (p[0] != 31 || p[1] != 139)) ||
-        (end - p >= 4 && (p[2] != 8 || (p[3] & 224)))) {
-      return ZC_INVALID;
-    }
-    if (end - p < 10) {
-      return ZC_TRUNCATED;
-    }
-    unsigned flags = p[3];
     const uint8_t *header = p;
-    p += 10;
-    if (flags & 4) {
-      if (end - p < 2) {
-        return ZC_TRUNCATED;
-      }
-      unsigned len = p[0] | p[1] << 8;
-      p += 2;
-      if ((size_t)(end - p) < len) {
-        return ZC_TRUNCATED;
-      }
-      p += len;
-    }
-    for (unsigned bit = 8; bit <= 16; bit *= 2) {
-      if (flags & bit) {
-        const uint8_t *term = memchr(p, 0, end - p);
-        if (!term) {
-          return ZC_TRUNCATED;
-        }
-        p = term + 1;
-      }
-    }
-    if (flags & 2) {
-      if (end - p < 2) {
-        return ZC_TRUNCATED;
-      }
-      if ((ziran_zip_crc32(0, header, p - header) & 65535) !=
-          (unsigned)(p[0] | p[1] << 8)) {
-        return ZC_INVALID;
-      }
-      p += 2;
+    ZcStatus status = gzip_header(&p, end);
+    if (status != ZC_OK) {
+      return status;
     }
     size_t start = out->size, consumed = 0;
     int ok = ziran_zip_inflate_member(p, end - p, SIZE_MAX, append, out, &consumed);

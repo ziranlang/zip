@@ -1,12 +1,61 @@
 /* Compare one stream with the host's zlib at every level. */
 #include "../codecs.h"
 #include "../deflate.h"
+#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <zlib.h>
 
 static int failures;
+
+static int pull(const uint8_t *input, size_t size, const uint8_t *plain,
+                size_t length) {
+  ZcGzipReader reader;
+  if (zc_gzip_open(&reader, input, size) != ZC_OK) {
+    return -1;
+  }
+  const uint8_t *data;
+  size_t n, at = 0;
+  int status;
+  while ((status = zc_gzip_next(&reader, &data, &n)) > 0) {
+    assert(n && n <= 16384 && n <= length - at && !memcmp(plain + at, data, n));
+    at += n;
+  }
+  assert(status < 0 || at == length);
+  zc_gzip_close(&reader);
+  return status;
+}
+
+static void check_pull(uint8_t *plain, unsigned length, int level, int strategy) {
+  z_stream z = {0};
+  assert(deflateInit2(&z, level, Z_DEFLATED, 31, 8, strategy) == Z_OK);
+  gz_header header = {
+      .name = (Bytef *)"example", .comment = (Bytef *)"comment", .hcrc = 1};
+  assert(deflateSetHeader(&z, &header) == Z_OK);
+  unsigned capacity = (unsigned)deflateBound(&z, length) + 64;
+  uint8_t *packed = malloc(capacity);
+  z.next_out = packed;
+  z.avail_out = capacity;
+  z.next_in = plain;
+  z.avail_in = length;
+  assert(deflate(&z, Z_FINISH) == Z_STREAM_END);
+  size_t size = z.total_out;
+  assert(deflateEnd(&z) == Z_OK);
+  packed[size] = 0xaa;
+  assert(!pull(packed, size + 1, plain, length));
+  assert(pull(packed, size - 1, plain, length) < 0);
+  assert(pull(packed, size / 2, plain, length) < 0);
+  packed[size - 8] ^= 1;
+  assert(pull(packed, size, plain, length) < 0);
+  packed[size - 8] ^= 1;
+  packed[size - 1] ^= 1;
+  assert(pull(packed, size, plain, length) < 0);
+  packed[size - 1] ^= 1;
+  packed[10] ^= 1;
+  assert(pull(packed, size, plain, length) < 0);
+  free(packed);
+}
 
 static void compare(const char *name, const uint8_t *bytes, size_t size) {
   uLong bound = compressBound(size) + 64;
@@ -146,6 +195,10 @@ int main(int count, char **args) {
     memset(record + 3, 'a', 45);
     record[3 + (i / 8) % 45] = 'b';
   }
+  check_pull(bytes, 0, 6, Z_DEFAULT_STRATEGY);
+  check_pull(bytes, MOST, 0, Z_DEFAULT_STRATEGY);
+  check_pull(bytes, MOST, 6, Z_FIXED);
+  check_pull(bytes, MOST, 9, Z_DEFAULT_STRATEGY);
   compare("hash collisions and short tails", bytes, 48 * 2048);
   for (int i = 1; i < count; i++) {
     FILE *file = fopen(args[i], "rb");

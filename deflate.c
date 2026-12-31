@@ -1,5 +1,6 @@
 #include "deflate.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct {
@@ -409,12 +410,18 @@ static int zc_quick_codes(Inflate *stream, const Codebook *literal,
   return ended;
 }
 
-static int codes(Inflate *stream, const Codebook *literal, const Codebook *distance) {
+static int codes(Inflate *stream, const Codebook *literal, const Codebook *distance,
+                 int pull) {
   for (;;) {
     if (stream->expected - stream->produced > 258 &&
         stream->length - stream->offset >= 8 &&
         zc_quick_codes(stream, literal, distance)) {
       return 1;
+    }
+    /* Pause between symbols, with enough room for any length/distance pair.
+     * The fast loop above also leaves the last byte of the output free. */
+    if (pull && sizeof stream->output - stream->used <= 258) {
+      return 2;
     }
     int value = next_code(stream, literal);
     if (value < 0 || value > 285) {
@@ -558,46 +565,121 @@ static int dynamic(Inflate *stream, Huffman *literal, Huffman *distance) {
 }
 
 /* CONSUMED takes the length of a member with bytes after it. */
-static int inflate_stream(Inflate *stream, size_t *consumed) {
+typedef struct {
   Huffman literal, distance;
-  int last;
-  do {
-    last = bits(stream, 1);
-    int kind = bits(stream, 2);
-    if (last < 0 || kind < 0 || kind == 3) {
-      stream->error = "invalid block type";
+  uint16_t literals[1 << ZC_QUICK_LITERAL], distances[1 << ZC_QUICK_DISTANCE];
+  Codebook lit, dist;
+  int last, kind;
+  size_t remaining;
+} InflateBlock;
+
+static int begin_block(Inflate *stream, InflateBlock *block) {
+  block->last = bits(stream, 1);
+  block->kind = bits(stream, 2);
+  if (block->last < 0 || block->kind < 0 || block->kind == 3) {
+    stream->error = "invalid block type";
+    return 0;
+  }
+  if (!block->kind) {
+    stream->bits = stream->count = 0;
+    int size = bits(stream, 16), inverse = bits(stream, 16);
+    if (size < 0 || inverse < 0 || ((unsigned)size ^ (unsigned)inverse) != 65535 ||
+        (size_t)size > stream->expected - stream->produced) {
+      stream->error = "invalid stored block lengths";
       return 0;
     }
-    if (kind == 0) {
-      stream->bits = stream->count = 0;
-      int size = bits(stream, 16), inverse = bits(stream, 16);
-      if (size < 0 || inverse < 0 || ((unsigned)size ^ (unsigned)inverse) != 65535 ||
-          (size_t)size > stream->expected - stream->produced) {
-        stream->error = "invalid stored block lengths";
-        return 0;
+    block->remaining = (size_t)size;
+  } else if (block->kind == 1) {
+    block->lit = (Codebook){fixed_literals, 511, NULL};
+    block->dist = (Codebook){fixed_distances, 31, NULL};
+  } else {
+    if (!dynamic(stream, &block->literal, &block->distance)) {
+      return 0;
+    }
+    zc_quick_table(block->literals, ZC_QUICK_LITERAL, &block->literal);
+    zc_quick_table(block->distances, ZC_QUICK_DISTANCE, &block->distance);
+    block->lit =
+        (Codebook){block->literals, (1u << ZC_QUICK_LITERAL) - 1, &block->literal};
+    block->dist =
+        (Codebook){block->distances, (1u << ZC_QUICK_DISTANCE) - 1, &block->distance};
+  }
+  return 1;
+}
+
+struct ZiranZipReader {
+  Inflate stream;
+  InflateBlock block;
+  int active, done;
+};
+
+ZIRAN_ZIP_API ZiranZipReader *ziran_zip_reader(const unsigned char *input,
+                                               size_t length) {
+  ZiranZipReader *reader = malloc(sizeof *reader);
+  if (reader) {
+    start_inflate(&reader->stream, SIZE_MAX, NULL, NULL);
+    reader->stream.input = input;
+    reader->stream.length = length;
+    reader->active = reader->done = 0;
+  }
+  return reader;
+}
+
+ZIRAN_ZIP_API int ziran_zip_next(ZiranZipReader *reader, const unsigned char **data,
+                                 size_t *length, size_t *consumed) {
+  Inflate *stream = &reader->stream;
+  InflateBlock *block = &reader->block;
+  stream->used = 0;
+  while (!reader->done && sizeof stream->output - stream->used > 258) {
+    if (!reader->active && !begin_block(stream, block)) {
+      reader->done = -1;
+      break;
+    }
+    reader->active = 1;
+    if (block->kind) {
+      int status = codes(stream, &block->lit, &block->dist, 1);
+      if (status == 2) {
+        break;
       }
-      int accepted = stored_bytes(stream, (size_t)size);
-      if (accepted != 1) {
-        return accepted;
+      if (status != 1) {
+        reader->done = -1;
+        break;
       }
     } else {
-      uint16_t literals[1 << ZC_QUICK_LITERAL], distances[1 << ZC_QUICK_DISTANCE];
-      Codebook lit = {fixed_literals, 511, NULL}, dist = {fixed_distances, 31, NULL};
-      if (kind == 2) {
-        if (!dynamic(stream, &literal, &distance)) {
-          return 0;
-        }
-        zc_quick_table(literals, ZC_QUICK_LITERAL, &literal);
-        zc_quick_table(distances, ZC_QUICK_DISTANCE, &distance);
-        lit = (Codebook){literals, (1u << ZC_QUICK_LITERAL) - 1, &literal};
-        dist = (Codebook){distances, (1u << ZC_QUICK_DISTANCE) - 1, &distance};
+      /* Leave one slot free so stored_bytes never flushes the borrowed chunk. */
+      size_t take = sizeof stream->output - stream->used - 1;
+      if (take > block->remaining) {
+        take = block->remaining;
       }
-      int accepted = codes(stream, &lit, &dist);
-      if (accepted != 1) {
-        return accepted;
+      if (take > SIZE_MAX - stream->produced || stored_bytes(stream, take) != 1) {
+        reader->done = -1;
+        break;
+      }
+      block->remaining -= take;
+      if (block->remaining) {
+        break;
       }
     }
-  } while (!last);
+    reader->active = 0;
+    reader->done = block->last;
+  }
+  *consumed = stream->offset;
+  *data = stream->output;
+  *length = stream->used;
+  return reader->done < 0 ? -1 : stream->used != 0;
+}
+
+static int inflate_stream(Inflate *stream, size_t *consumed) {
+  InflateBlock block;
+  do {
+    if (!begin_block(stream, &block)) {
+      return 0;
+    }
+    int accepted = block.kind ? codes(stream, &block.lit, &block.dist, 0)
+                              : stored_bytes(stream, block.remaining);
+    if (accepted != 1) {
+      return accepted;
+    }
+  } while (!block.last);
   if ((!consumed && has_input(stream)) ||
       (stream->expected != SIZE_MAX && stream->produced != stream->expected)) {
     return 0;

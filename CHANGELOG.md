@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Read a gzip member in bounded chunks and verify its checksum and size at EOF.
+
 - Retain Zstandard matches across flushes and limit decoder windows before allocation.
 
 - Process isolated bzip2 literals without starting a separate run for each byte.

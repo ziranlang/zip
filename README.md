@@ -16,6 +16,16 @@ Node's output. The decoder checks the checksum and size of each gzip member,
 including concatenated members. `maxOutputLength` bounds the combined result.
 This entry works on whole buffers. Streams and Zstandard remain unsupported.
 
+## Reading gzip in C99
+
+`zc_gzip_open` borrows the compressed buffer for one member. Call
+`zc_gzip_next` until it returns zero, then call `zc_gzip_close`. Each positive
+result lends up to 16 KiB until the next call. Only zero confirms the checksum
+and size. Discard partial output on error and close even on early exit.
+The reader reuses the existing C99 DEFLATE tables, history and header checks
+so a sequential archive consumer can pause without buffering a whole member.
+See `tests/deflate.c` for comparisons against system zlib.
+
 ## Zstandard in C99
 
 Include `<zstd.h>` in a Ziran C99 program. `tests/zstd.c` shows the complete

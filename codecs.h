@@ -11,6 +11,21 @@ typedef enum { ZC_DEFLATE, ZC_ZLIB, ZC_GZIP, ZC_LZ4 } ZcFormat;
 
 typedef enum { ZC_OK, ZC_INVALID, ZC_TRUNCATED, ZC_LIMIT, ZC_MEMORY } ZcStatus;
 
+/* Pull one gzip member from a borrowed buffer. After a successful open, next
+ * returns 1 with a nonempty chunk valid until next/close, 0 after verifying
+ * the trailer, or -1 on error. Discard provisional output on error. Call close
+ * even when stopping early. Following members are left unread. */
+typedef struct {
+  struct ZiranZipReader *raw;
+  const uint8_t *data;
+  size_t size;
+  uint32_t crc, produced;
+} ZcGzipReader;
+
+ZIRAN_ZIP_API ZcStatus zc_gzip_open(ZcGzipReader *, const uint8_t *, size_t);
+ZIRAN_ZIP_API int zc_gzip_next(ZcGzipReader *, const uint8_t **, size_t *);
+ZIRAN_ZIP_API void zc_gzip_close(ZcGzipReader *);
+
 /* Decode one complete gzip member. On success the caller owns the returned
  * bytes and advances by consumed. Trailer diagnostics remain available on
  * a checksum or size failure. No unverified payload is returned. */
@@ -32,8 +47,8 @@ ZIRAN_ZIP_API uint8_t *zc_deflate_block(const uint8_t *, size_t, int level, int 
 ZIRAN_ZIP_API uint8_t *zc_gunzip(const uint8_t *, size_t, size_t limit, size_t *,
                                  ZcStatus *);
 
-/* Decode a zlib stream in pieces, for output too large to hold. Returns 1 after a checked
- * stream, 0 for malformed input and -1 when CHUNK rejects a piece. The check
+/* Decode a zlib stream in pieces, for output too large to hold. Returns 1 after a
+ * checked stream, 0 for malformed input and -1 when CHUNK rejects a piece. The check
  * comes last, so discard the pieces unless the result is 1. */
 ZIRAN_ZIP_API int zc_inflate_zlib_to(const uint8_t *, size_t,
                                      int (*chunk)(void *state, const unsigned char *,

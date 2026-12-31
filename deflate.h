@@ -47,6 +47,13 @@ ZIRAN_ZIP_API int ziran_zip_inflate_window(const unsigned char **bytes, size_t *
                                            unsigned char *ring, size_t capacity,
                                            ZiranZipChunk chunk, void *state,
                                            const char **error);
+/* Pull raw DEFLATE from a borrowed input span. Free the reader with free().
+ * Next returns 1 for a chunk borrowed until the next call, 0 at the end or
+ * -1 for invalid input. CONSUMED locates the trailer at end of stream. */
+typedef struct ZiranZipReader ZiranZipReader;
+ZIRAN_ZIP_API ZiranZipReader *ziran_zip_reader(const unsigned char *, size_t);
+ZIRAN_ZIP_API int ziran_zip_next(ZiranZipReader *, const unsigned char **,
+                                 size_t *length, size_t *consumed);
 /* A gzip member ends at the final block, followed by its own trailer. */
 ZIRAN_ZIP_API int ziran_zip_inflate_member(const unsigned char *input, size_t length,
                                            size_t expected, ZiranZipChunk chunk,
