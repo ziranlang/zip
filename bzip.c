@@ -247,7 +247,7 @@ static ZcStatus bz_restore(BzBuffer *out, uint32_t *rows, unsigned n, unsigned s
       repeats = 0;
       previous = 256;
     } else {
-      if (!bz_space(out, 1)) {
+      if (out->size == out->capacity && !bz_space(out, 1)) {
         return out->status;
       }
       out->data[out->size++] = (uint8_t)c;
@@ -444,7 +444,7 @@ static void bz_put(BzWriter *w, unsigned width, uint32_t value) {
   w->bits = (w->bits << width) | value;
   w->used += width;
   while (w->used >= 8) {
-    if (!bz_space(&w->bytes, 1)) {
+    if (w->bytes.size == w->bytes.capacity && !bz_space(&w->bytes, 1)) {
       return;
     }
     w->used -= 8;
@@ -776,7 +776,21 @@ ZIRAN_ZIP_API uint8_t *zc_bzip_write(ZcBzWrite *state, const uint8_t *src,
     return bz_result(&w.bytes, size, status);
   }
   state->block = block;
+  unsigned threshold = state->level * 100000u - 19;
   for (size_t i = 0; i < length && w.bytes.status == ZC_OK; ++i) {
+    /* A different next byte completes a single literal. Keep the last byte
+     * pending so a run can still continue across calls and block boundaries. */
+    if (state->run == 1 && state->byte != src[i]) {
+      unsigned c = state->byte;
+      state->block[state->size++] = (uint8_t)c;
+      uint32_t crc = ~state->checksum;
+      state->checksum = ~((crc << 8) ^ table[(crc >> 24) ^ c]);
+      if (state->size >= threshold) {
+        bz_write_block(&w, state);
+      }
+      state->byte = src[i];
+      continue;
+    }
     if (state->run && (state->byte != src[i] || state->run == 255)) {
       bz_run(&w, state, table);
     }
