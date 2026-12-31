@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Stream DEFLATE entries to ZIP sinks and expose safe access permissions when reading.
+
 - Read a gzip member in bounded chunks and verify its checksum and size at EOF.
 
 - Retain Zstandard matches across flushes and limit decoder windows before allocation.

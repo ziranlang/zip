@@ -7,7 +7,7 @@
 
 /* APPNOTE.TXT, .ZIP File Format Specification 6.3. */
 
-enum { ZIP_DATE = 1 << 5 | 1, ZIP_UTF8 = 0x800 };
+enum { ZIP_DATE = 1 << 5 | 1, ZIP_UTF8 = 0x800, ZIP_DESCRIPTOR = 8 };
 
 static unsigned char *room_for(ZiranZipBuild *build, unsigned char **bytes,
                                size_t *length, size_t *room, size_t more) {
@@ -61,10 +61,11 @@ static void emit(ZiranZipBuild *build, const void *bytes, size_t length) {
 }
 
 /* What the local and the central header share. */
-static unsigned char *put_common(unsigned char *at, int deflated, uint32_t crc,
-                                 size_t packed, size_t length, size_t name) {
+static unsigned char *put_common(unsigned char *at, int deflated, unsigned flags,
+                                 uint32_t crc, size_t packed, size_t length,
+                                 size_t name) {
   at = put16(at, 20);
-  at = put16(at, ZIP_UTF8);
+  at = put16(at, ZIP_UTF8 | flags);
   at = put16(at, deflated ? 8 : 0);
   at = put16(at, 0);
   at = put16(at, ZIP_DATE);
@@ -122,11 +123,11 @@ static void index_entry(ZiranZipBuild *build, size_t offset) {
 
 /* Writes the local header of an entry and remembers the central one. */
 static void add_entry(ZiranZipBuild *build, const char *name, int deflated,
-                      uint32_t crc, size_t packed, size_t length) {
+                      unsigned flags, uint32_t crc, size_t packed, size_t length) {
   size_t name_length = strlen(name);
   uint32_t offset = (uint32_t)build->length;
   unsigned char local[30], *at = put32(local, 0x04034b50u);
-  at = put_common(at, deflated, crc, packed, length, name_length);
+  at = put_common(at, deflated, flags, crc, packed, length, name_length);
   put16(at, 0);
   if (!name_length || name_length > 0xffff || length > 0xfffffffeu || build->rest ||
       build->count == 0xffff) {
@@ -142,7 +143,7 @@ static void add_entry(ZiranZipBuild *build, const char *name, int deflated,
   }
   central = put32(central, 0x02014b50u);
   central = put16(central, 20);
-  central = put_common(central, deflated, crc, packed, length, name_length);
+  central = put_common(central, deflated, flags, crc, packed, length, name_length);
   memset(central, 0, 12);
   central = put32(central + 12, offset);
   memcpy(central, name, name_length);
@@ -169,10 +170,50 @@ void ziran_zip_add(ZiranZipBuild *build, const char *name, const void *bytes,
       packed = length;
     }
   }
-  add_entry(build, name, made != NULL, ziran_zip_crc32(0, bytes, length), packed,
+  add_entry(build, name, made != NULL, 0, ziran_zip_crc32(0, bytes, length), packed,
             length);
   emit(build, made ? made : bytes, packed);
   free(made);
+}
+
+void ziran_zip_add_deflated(ZiranZipBuild *build, const char *name, const void *bytes,
+                            size_t length, int level) {
+  if (build->failed || length > 0xfffffffeu) {
+    build->failed = 1;
+    return;
+  }
+  size_t central = build->directory_length;
+  add_entry(build, name, 1, ZIP_DESCRIPTOR, 0, 0, 0);
+  size_t start = build->length;
+  const uint8_t *p = length ? bytes : (const uint8_t *)"";
+  size_t left = length;
+  uint32_t crc = 0;
+  do {
+    if (build->failed) {
+      return;
+    }
+    size_t block = left > 131072 ? 131072 : left, packed = 0;
+    uint8_t *encoded = zc_deflate_block(p, block, level, block == left, &packed);
+    if (!encoded) {
+      build->failed = 1;
+      return;
+    }
+    emit(build, encoded, packed);
+    free(encoded);
+    crc = ziran_zip_crc32(crc, p, block);
+    p += block;
+    left -= block;
+  } while (left);
+  if (build->failed) {
+    return;
+  }
+  unsigned char descriptor[16];
+  unsigned char *at = put32(descriptor, 0x08074b50u);
+  at = put32(at, crc);
+  at = put32(at, (uint32_t)(build->length - start));
+  put32(at, (uint32_t)length);
+  memcpy(build->directory + central + 16, descriptor + 4, 12);
+  emit(build, descriptor, sizeof descriptor);
 }
 
 int ziran_zip_has(const ZiranZipBuild *build, const char *name) {
@@ -194,7 +235,7 @@ int ziran_zip_has(const ZiranZipBuild *build, const char *name) {
 
 void ziran_zip_begin(ZiranZipBuild *build, const char *name, uint32_t crc,
                      size_t length) {
-  add_entry(build, name, 0, crc, length, length);
+  add_entry(build, name, 0, 0, crc, length, length);
   build->rest = length;
   build->announced = crc;
   build->crc = 0;

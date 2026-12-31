@@ -165,6 +165,27 @@ static void refusals(void) {
 
 /* Directory order is independent of local header order. A rearranged
  * directory must still reject a local record inside another file. */
+static void permissions(void) {
+  ZiranZipBuild build = {0};
+  ZiranZipArchive archive = {0};
+  size_t length;
+  ziran_zip_add_deflated(&build, "script", "x", 1, 6);
+  build.directory[5] = 3;
+  build.directory[40] = 0355;
+  build.directory[41] = 0217;
+  unsigned char *data = ziran_zip_build(&build, &length);
+  assert(data && !ziran_zip_parse_bounded(&archive, data, length, 1024, 0));
+  assert(ziran_zip_parse_bounded(&archive, data, length, 1024, 1));
+  assert(archive.entries[0].permissions == 0755 && archive.entries[0].method == 8);
+  ziran_zip_clear(&archive);
+  free(data);
+  Store store = {.broken = 1};
+  build.write = write_store;
+  build.state = &store;
+  ziran_zip_add_deflated(&build, "empty", NULL, 0, 6);
+  assert(!ziran_zip_finish(&build));
+}
+
 static void reordered(void) {
   ZiranZipBuild build = {0};
   ZiranZipArchive archive = {0};
@@ -331,7 +352,12 @@ int main(int count, char **args) {
   for (int at = 2; at < count; at++) {
     size_t size;
     unsigned char *bytes = load(args[at], &size);
-    ziran_zip_add(&build, strrchr(args[at], '/') + 1, bytes, size, at == 2 ? 0 : 6);
+    const char *name = strrchr(args[at], '/') + 1;
+    if (at == 2) {
+      ziran_zip_add(&build, name, bytes, size, 0);
+    } else {
+      ziran_zip_add_deflated(&build, name, bytes, size, 6);
+    }
     free(bytes);
   }
   unsigned char *made = ziran_zip_build(&build, &length);
@@ -356,6 +382,7 @@ int main(int count, char **args) {
     damage(made, length);
     pieces(count - 2, args + 2);
     refusals();
+    permissions();
     reordered();
     many();
   }

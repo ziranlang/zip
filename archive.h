@@ -22,6 +22,8 @@ typedef struct {
   uint16_t flags;
   uint16_t method;
   int directory;
+  /* Access bits only, or -1 when the creator did not supply permissions. */
+  int permissions;
 } ZiranZipEntry;
 
 /* Reads exactly LENGTH bytes at OFFSET of an archive, or returns 0. */
@@ -52,6 +54,9 @@ int ziran_zip_parse(ZiranZipArchive *archive, const unsigned char *bytes,
    well as for all its files together. */
 int ziran_zip_parse_limited(ZiranZipArchive *archive, const unsigned char *bytes,
                             size_t length, uint32_t limit);
+/* In-memory input with explicit bounds on both bytes and directory entries. */
+int ziran_zip_parse_bounded(ZiranZipArchive *archive, const unsigned char *bytes,
+                            size_t length, uint32_t limit, uint32_t entries);
 /* The same for an archive of LENGTH bytes that READ gets from a file. STATE stays
    alive until clear(). At most ENTRIES entries, instead of ZIRAN_ZIP_ENTRY_LIMIT. */
 int ziran_zip_parse_source(ZiranZipArchive *archive, ZiranZipRead read, void *state,

@@ -28,6 +28,10 @@ typedef struct {
    are, as OpenDocument asks for its first entry. A failure stays until the end. */
 void ziran_zip_add(ZiranZipBuild *build, const char *name, const void *bytes,
                    size_t length, int level);
+/* Always use DEFLATE, even for short or incompressible data. The encoded
+   payload goes to WRITE in bounded blocks followed by a data descriptor. */
+void ziran_zip_add_deflated(ZiranZipBuild *build, const char *name, const void *bytes,
+                            size_t length, int level);
 /* Whether an entry of that name was added. */
 int ziran_zip_has(const ZiranZipBuild *build, const char *name);
 /* Adds a file of LENGTH bytes and that CRC-32, stored as it is, whose bytes follow in

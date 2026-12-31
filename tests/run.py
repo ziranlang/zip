@@ -56,6 +56,7 @@ def main() -> int:
                 assert all(archive.read(name) == files[name] for name in names)
                 if len(names) > 1:
                     assert archive.getinfo("mimetype").compress_type == zipfile.ZIP_STORED
+                    assert all(archive.getinfo(name).compress_type == zipfile.ZIP_DEFLATED for name in names[1:])
                     assert archive.getinfo("text.xml").compress_size < 20000
         print("zip: 3 of 3 archives")
     return 0

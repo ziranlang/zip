@@ -1,6 +1,8 @@
 #include "archive.h"
 #include "deflate.h"
+#ifndef ZIRAN_TEXT_H
 #include "../text/ziran_text.h"
+#endif
 
 #include <stdlib.h>
 #include <string.h>
@@ -189,7 +191,17 @@ static int central_entry(ZiranZipArchive *archive, size_t index, size_t *offset,
       (entry->method == 0 && (entry->flags & 6u) != 0)) {
     return failure(archive, "unsupported encryption, compression or flags");
   }
-  uint32_t mode = little32(header + 38) >> 16;
+  uint32_t attributes = little32(header + 38);
+  uint32_t mode = attributes >> 16;
+  entry->permissions = -1;
+  if (attributes && header[5] == 3) {
+    entry->permissions = (int)(mode & 0777u);
+  } else if (attributes && header[5] == 0) {
+    entry->permissions = (attributes & 16u) ? 0775 : 0664;
+    if (attributes & 1u) {
+      entry->permissions &= ~0222;
+    }
+  }
   uint32_t kind = mode & 0170000u;
   if (kind != 0 && kind != 0100000u && kind != 0040000u) {
     return failure(archive, "links and special files are unsupported");
@@ -372,11 +384,16 @@ int ziran_zip_parse(ZiranZipArchive *archive, const unsigned char *bytes,
 
 int ziran_zip_parse_limited(ZiranZipArchive *archive, const unsigned char *bytes,
                             size_t length, uint32_t limit) {
+  return ziran_zip_parse_bounded(archive, bytes, length, limit, ZIRAN_ZIP_ENTRY_LIMIT);
+}
+
+int ziran_zip_parse_bounded(ZiranZipArchive *archive, const unsigned char *bytes,
+                            size_t length, uint32_t limit, uint32_t entries) {
   ziran_zip_clear(archive);
   archive->bytes = bytes;
   archive->length = length;
   archive->limit = limit;
-  return bytes ? parse_archive(archive, ZIRAN_ZIP_ENTRY_LIMIT, NULL)
+  return bytes ? parse_archive(archive, entries, NULL)
                : failure(archive, "archive is truncated or too large");
 }
 

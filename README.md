@@ -2,6 +2,15 @@
 
 Read and write ZIP archives, extract files and work with gzip data.
 
+## Streaming ZIP entries in C99
+
+`ziran_zip_add_deflated` uses the existing raw DEFLATE block encoder and ZIP
+writer. It writes even short files with method 8 and sends at most 128 KiB
+of input per block. Set `ZiranZipBuild.write` for bounded output storage.
+`ziran_zip_parse_bounded` sets byte and entry limits independently. Each entry
+reports access permissions without special bits, or -1 if unspecified. Host
+code owns file creation and permission changes. See `tests/build.c`.
+
 ## Gzip buffers
 
 Map `node:zlib` to `ziran/zip/zlib` for `gzip`, `gunzip`, `gzipSync` and
