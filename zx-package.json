@@ -23,7 +23,7 @@
     "native": "native.json",
     "include": [
       "files.c", "files.h", "codecs.h", "deflate.h", "archive.h", "build.h",
-      "bzip.c", "bzip.h", "xz.c", "xz.h", "zstd.c"
+      "bzip.c", "bzip.h", "xz.c", "xz.h", "zstd.c", "ziran_tar.h"
     ]
   },
   "assets": ["LICENSE", "ZLIB-LICENSE", "BZIP2-LICENSE"]

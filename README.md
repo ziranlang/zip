@@ -2,6 +2,23 @@
 
 Read and write ZIP archives, extract files and work with gzip data.
 
+## Sequential TAR in C99
+
+`ziran_tar.h` handles TAR records independently of their compression. Use
+`zt_start` for file or directory headers and `zt_next` for reading. The host
+streams each body, handles `zt_padding`, checks paths and decides which entry
+types to allow. `tests/tar.c` exercises GNU long names, binary sizes and PAX
+metadata. The reader limits names to 4096 bytes and each metadata record to
+1 MiB. It rejects sparse PAX formats and leaves links and special file policy
+to the caller.
+
+The Python frontend's TAR implementation uses Python objects. The C99 reader
+and writer use the same field layout with the ZIP module's existing gzip
+streams. We checked the POSIX layout in glibc `tar.h` (LGPL-2.1-or-later),
+Rust tar 0.4.45 (MIT or Apache-2.0) for interchange and libarchive 3.7.4
+(BSD-2-Clause) as a host library. The portable implementation uses no host
+archive library or third-party code.
+
 ## Streaming ZIP entries in C99
 
 `ziran_zip_add_deflated` uses the existing raw DEFLATE block encoder and ZIP

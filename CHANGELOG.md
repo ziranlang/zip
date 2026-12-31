@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Read sequential TAR records and write GNU headers, including long paths.
+
 - Stream DEFLATE entries to ZIP sinks and expose safe access permissions when reading.
 
 - Read a gzip member in bounded chunks and verify its checksum and size at EOF.
